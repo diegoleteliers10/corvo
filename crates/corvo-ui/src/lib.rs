@@ -1310,6 +1310,10 @@ pub struct Launcher {
     #[cfg(target_os = "windows")]
     windows_region_size: Option<(f32, f32, f32)>,
     force_expanded: bool,
+    /// Set once the panel has been active. A window that never became active
+    /// must not dismiss itself, or a slow activation leaves the app with no
+    /// panel at all.
+    activated_once: bool,
     _activation_sub: Subscription,
 }
 
@@ -1770,7 +1774,9 @@ impl Launcher {
         window.focus(&focus_handle, cx);
         let image_cache = gpui::RetainAllImageCache::new(cx);
         let _activation_sub = cx.observe_window_activation(window, |launcher, window, _cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                launcher.activated_once = true;
+            } else if launcher.activated_once {
                 launcher.dismiss(window);
             }
         });
@@ -1836,6 +1842,7 @@ impl Launcher {
             #[cfg(target_os = "windows")]
             windows_region_size: None,
             force_expanded: false,
+            activated_once: false,
             _activation_sub,
         };
         launcher.rebuild_root_flat_items();
@@ -6835,6 +6842,14 @@ impl Launcher {
             .strip_prefix("builtin-commands:")
             .map(str::to_owned)
         {
+            // Pages that live in the launcher open in place. Dismissing the
+            // panel first destroys the window and recreates it while the app
+            // is handing focus back, and the new panel can lose the race and
+            // disappear before it is ever active.
+            if builtin_page_command(&cmd_id) == Some(LauncherPage::CalculatorHistory) {
+                self.open_calculator_history_page(window, cx);
+                return;
+            }
             self.dismiss(window);
             execute_command_intent(&cmd_id, cx);
             return;
@@ -11789,6 +11804,16 @@ fn declared_no_view_result_id(cmd_id: &str) -> Option<String> {
     None
 }
 
+/// Built-in commands that only switch the launcher to one of its own pages.
+/// They run on the live panel: the generic path dismisses the window first,
+/// and recreating it while macOS hands focus back can leave no panel at all.
+fn builtin_page_command(cmd_id: &str) -> Option<LauncherPage> {
+    match cmd_id {
+        "calculator-history" | "Calculator History" => Some(LauncherPage::CalculatorHistory),
+        _ => None,
+    }
+}
+
 fn execute_command_intent(cmd_id: &str, cx: &mut App) {
     #[cfg(target_os = "windows")]
     if matches!(
@@ -12811,6 +12836,20 @@ mod tests {
                 .any(|(_, intent)| matches!(intent, corvo_platform::HotkeyIntent::Command(k) if k == corvo_config::builtin_keys::CLEAR_CLIPBOARD_HISTORY)),
             "an emptied shortcut still bound"
         );
+    }
+
+    #[test]
+    fn only_page_commands_open_in_place() {
+        assert_eq!(
+            builtin_page_command("calculator-history"),
+            Some(LauncherPage::CalculatorHistory)
+        );
+        assert_eq!(
+            builtin_page_command("Calculator History"),
+            Some(LauncherPage::CalculatorHistory)
+        );
+        assert_eq!(builtin_page_command("quit-corvo"), None);
+        assert_eq!(builtin_page_command("open-settings"), None);
     }
 
     #[gpui::test]
