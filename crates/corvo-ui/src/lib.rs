@@ -12259,6 +12259,8 @@ fn open_launcher_for(page: LauncherPage, query: String, cx: &mut App) {    corvo
         window.activate_window();
     });
     cx.activate(true);
+    #[cfg(target_os = "linux")]
+    let _ = window.update(cx, |_, window, _| force_x11_focus(window));
     corvo_platform::update_screens_cache();
     corvo_platform::make_panel_instant(window_width as f64, initial_height as f64);
     let clipboard_source = previous_name.clone();
@@ -12380,6 +12382,94 @@ fn window_kind() -> WindowKind {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn window_kind() -> WindowKind {
     WindowKind::PopUp
+}
+
+/// GPUI maps PopUp as _NET_WM_WINDOW_TYPE_NOTIFICATION, which most WMs
+/// never focus. Fix the hints and take X input focus ourselves.
+#[cfg(target_os = "linux")]
+fn force_x11_focus(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{
+        connection::Connection,
+        properties::WmHints,
+        protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, MapState, PropMode},
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+        CURRENT_TIME,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let xid: u32 = match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        RawWindowHandle::Xlib(h) => h.window as u32,
+        _ => return, // Wayland: nothing to do
+    };
+
+    std::thread::spawn(move || {
+        let Ok((conn, _)) = RustConnection::connect(None) else {
+            return;
+        };
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+
+        // Wait until the window is mapped.
+        let mut viewable = false;
+        for _ in 0..100 {
+            viewable = conn
+                .get_window_attributes(xid)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+            if viewable {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !viewable {
+            return;
+        }
+
+        // (a) Tell the WM the window accepts keyboard input.
+        let mut hints = WmHints::new();
+        hints.input = Some(true);
+        let _ = hints.set(&conn, xid);
+
+        // (b) Make it focusable but still floating/untiled.
+        if let (Some(wm_type), Some(utility)) = (
+            atom("_NET_WM_WINDOW_TYPE"),
+            atom("_NET_WM_WINDOW_TYPE_UTILITY"),
+        ) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                wm_type,
+                AtomEnum::ATOM,
+                &[utility],
+            );
+        }
+        let _ = conn.flush();
+
+        // (c) Take input focus, retrying in case the WM steals it back.
+        for _ in 0..20 {
+            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, xid, CURRENT_TIME);
+            let _ = conn.flush();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let focused = conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.focus == xid);
+            if focused {
+                return;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
