@@ -31,13 +31,13 @@ mod app_uninstall;
 /// Chrome DevTools Protocol client; compiled everywhere so its parsing
 /// tests run on every OS, but only wired on Windows and Linux.
 pub mod cdp;
-// Disabled: Linux only.
-// #[cfg(all(unix, not(target_os = "macos")))]
-// mod linux;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
+// Disabled: Windows only.
+// #[cfg(target_os = "windows")]
+// mod windows;
 
 /// One window the user can switch to. `PlatformOps::list_windows`
 /// returns them front window first.

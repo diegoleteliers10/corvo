@@ -16,24 +16,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux disabled: macOS and Windows only.
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
+          # Disabled: Windows only. macOS and Linux CI remain active.
+          # - target: x86_64-pc-windows-msvc
+          #   os: windows-latest
           - target: x86_64-apple-darwin
             os: macos-latest
-          # - target: x86_64-unknown-linux-gnu
-          #   os: ubuntu-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      # Disabled: Linux only.
-      # - name: Install System Dependencies (Linux)
-      #   if: runner.os == 'Linux'
-      #   run: |
-      #     sudo apt-get update
-      #     sudo apt-get install -y pkg-config libssl-dev libvulkan-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxfixes-dev
+      - name: Install System Dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libvulkan-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxfixes-dev
 
       - name: Set up Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,6 +53,7 @@ jobs:
       - name: Check extension template
         run: ./scripts/check-template.sh
 
-      - name: Test Windows platform
-        if: runner.os == 'Windows'
-        run: cargo test -p corvo-platform --lib --target ${{ matrix.target }} windows
+      # Disabled: Windows only.
+      # - name: Test Windows platform
+      #   if: runner.os == 'Windows'
+      #   run: cargo test -p corvo-platform --lib --target ${{ matrix.target }} windows
