@@ -31,12 +31,13 @@ mod app_uninstall;
 /// Chrome DevTools Protocol client; compiled everywhere so its parsing
 /// tests run on every OS, but only wired on Windows and Linux.
 pub mod cdp;
-#[cfg(all(unix, not(target_os = "macos")))]
-mod linux;
+// Disabled: macOS only.
+// #[cfg(all(unix, not(target_os = "macos")))]
+// mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
+// #[cfg(target_os = "windows")]
+// mod windows;
 
 /// A window on the desktop, as `window-management` sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
