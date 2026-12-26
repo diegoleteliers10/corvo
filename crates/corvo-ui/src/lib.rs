@@ -849,6 +849,52 @@ impl Render for ActionToast {
     }
 }
 
+/// Reveals a file in Finder, or opens its info window. Waits for the
+/// helper to exit, so callers run it on the background executor.
+fn reveal_in_finder(
+    path: &std::path::Path,
+    reveal: bool,
+) -> std::io::Result<std::process::ExitStatus> {
+    if reveal {
+        std::process::Command::new("open").arg("-R").arg(path).status()
+    } else {
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
+            .arg(path.as_os_str())
+            .status()
+    }
+}
+
+/// The toast for a Finder reveal, from the helper's exit status.
+fn finder_notice(
+    result: std::io::Result<std::process::ExitStatus>,
+    file_name: &str,
+    reveal: bool,
+) -> ToastNotice {
+    match result {
+        Ok(status) if status.success() => ToastNotice::success(
+            ToastCategory::Uninstallation,
+            if reveal {
+                "Showing in Finder"
+            } else {
+                "Showing file info"
+            },
+            file_name,
+        ),
+        Ok(status) => ToastNotice::failure(
+            ToastCategory::Uninstallation,
+            "Could not open Finder action",
+            format!("Exit code {}", status.code().unwrap_or(-1)),
+        ),
+        Err(error) => ToastNotice::failure(
+            ToastCategory::Uninstallation,
+            "Could not open Finder action",
+            error.to_string(),
+        ),
+    }
+}
+
 fn show_action_toast(notice: ToastNotice, cx: &mut App) {
     if let Some(handle) = cx.try_global::<ToastWindowGlobal>().map(|global| global.0) {
         if cx.windows().contains(&handle.into()) {
@@ -6613,43 +6659,21 @@ impl Launcher {
                         _ => None,
                     };
                     if let Some(path) = path {
-                        let show_in_finder = entry_id == "uninstaller:show-in-finder";
-                        let result = if show_in_finder {
-                            std::process::Command::new("open")
-                                .arg("-R")
-                                .arg(&path)
-                                .status()
-                        } else {
-                            std::process::Command::new("osascript")
-                                .arg("-e")
-                                .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
-                                .arg(path.as_os_str())
-                                .status()
-                        };
-                        let notice = match result {
-                            Ok(status) if status.success() => ToastNotice::success(
-                                ToastCategory::Uninstallation,
-                                if show_in_finder {
-                                    "Showing in Finder"
-                                } else {
-                                    "Showing file info"
-                                },
-                                path.file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or("Selected file"),
-                            ),
-                            Ok(status) => ToastNotice::failure(
-                                ToastCategory::Uninstallation,
-                                "Could not open Finder action",
-                                format!("Exit code {}", status.code().unwrap_or(-1)),
-                            ),
-                            Err(error) => ToastNotice::failure(
-                                ToastCategory::Uninstallation,
-                                "Could not open Finder action",
-                                error.to_string(),
-                            ),
-                        };
-                        show_action_toast(notice, cx);
+                        let reveal = entry_id == "uninstaller:show-in-finder";
+                        let file_name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Selected file")
+                            .to_string();
+                        // The helper waits for Finder, so it leaves the UI thread.
+                        cx.spawn(async move |_, cx| {
+                            let status = cx
+                                .background_spawn(async move { reveal_in_finder(&path, reveal) })
+                                .await;
+                            let notice = finder_notice(status, &file_name, reveal);
+                            cx.update(|cx| show_action_toast(notice, cx));
+                        })
+                        .detach();
                     }
                     cx.notify();
                 }
@@ -7324,16 +7348,22 @@ impl Launcher {
                     .selected_result()
                     .map(|result| result.id.clone())
                     .unwrap_or_default();
-                let notice = match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let result = corvo_platform::copy_image_to_pasteboard(&bytes)
-                            .map_err(|error| error.to_string());
-                        copy_notice(&result_id, result, "image")
-                    }
-                    Err(error) => copy_notice(&result_id, Err(error.to_string()), "image"),
-                };
-                self.dismiss(window);
-                show_action_toast(notice, cx);
+                // The pasteboard is set before the panel closes, so a paste
+                // into the previous app finds the image. Only the file read
+                // leaves the UI thread.
+                cx.spawn_in(window, async move |this, cx| {
+                    let bytes = cx.background_spawn(async move { std::fs::read(&path) }).await;
+                    let _ = this.update_in(cx, |launcher, window, cx| {
+                        let result = bytes.map_err(|error| error.to_string()).and_then(|bytes| {
+                            corvo_platform::copy_image_to_pasteboard(&bytes)
+                                .map_err(|error| error.to_string())
+                        });
+                        let notice = copy_notice(&result_id, result, "image");
+                        launcher.dismiss(window);
+                        show_action_toast(notice, cx);
+                    });
+                })
+                .detach();
             }
             Ok(Action::PasteImage(path)) => {
                 let result_id = self
@@ -7352,7 +7382,8 @@ impl Launcher {
                 corvo_platform::forget_launcher_panel();
                 window.remove_window();
                 cx.spawn(async move |_this, cx| {
-                    let result = if let Ok(bytes) = std::fs::read(&path) {
+                    let bytes = cx.background_spawn(async move { std::fs::read(&path) }).await;
+                    let result = if let Ok(bytes) = bytes {
                         if let Some(pid) = previous_pid {
                             corvo_platform::auto_paste_image(pid, &bytes)
                                 .await
@@ -11520,14 +11551,16 @@ pub fn run(
                         let _ = corvo_platform::open_url(&url);
                     }
                     corvo_platform::HotkeyIntent::RunSystemAction(action_id) => {
-                        cx.update(|cx| {
-                            execute_system_action_intent(&action_id, cx);
-                        });
+                        cx.spawn(async move |cx| {
+                            execute_system_action_intent(&action_id, cx).await;
+                        })
+                        .detach();
                     }
                     corvo_platform::HotkeyIntent::OpenSystemSetting(setting_id) => {
-                        cx.update(|cx| {
-                            execute_system_setting_intent(&setting_id, cx);
-                        });
+                        cx.spawn(async move |cx| {
+                            execute_system_setting_intent(&setting_id, cx).await;
+                        })
+                        .detach();
                     }
                     corvo_platform::HotkeyIntent::ClipboardHistory => {
                         cx.update(|cx| {
@@ -11580,12 +11613,13 @@ pub fn run(
     });
 }
 
-fn execute_system_action_intent(action_id: &str, cx: &mut App) {
-    let registry = cx.global::<RegistryGlobal>().0.clone();
+async fn execute_system_action_intent(action_id: &str, cx: &mut AsyncApp) {
+    let registry = cx.update(|cx| cx.global::<RegistryGlobal>().0.clone());
     if let Some(cmd) = registry
         .commands()
         .iter()
         .find(|c| c.id() == "system-actions")
+        .cloned()
     {
         let mut target_id = action_id.to_string();
         for action in corvo_system_actions::get_system_actions() {
@@ -11596,7 +11630,12 @@ fn execute_system_action_intent(action_id: &str, cx: &mut App) {
         }
         let result_id = format!("system-actions:action:{target_id}");
         let ctx = ExecutionContext::default();
-        if let Ok(action) = smol::block_on(cmd.execute(&result_id, &ctx)) {
+        // The command decides on the background executor. An execute that
+        // starts to await must never stall the UI thread.
+        let action = cx
+            .background_spawn(async move { cmd.execute(&result_id, &ctx).await })
+            .await;
+        if let Ok(action) = action {
             match action {
                 Action::RunShell(shell_cmd) => match target_id.as_str() {
                     "volume-up" | "volume-down" => {
@@ -11719,12 +11758,13 @@ fn execute_system_action_intent(action_id: &str, cx: &mut App) {
     }
 }
 
-fn execute_system_setting_intent(setting_id: &str, cx: &mut App) {
-    let registry = cx.global::<RegistryGlobal>().0.clone();
+async fn execute_system_setting_intent(setting_id: &str, cx: &mut AsyncApp) {
+    let registry = cx.update(|cx| cx.global::<RegistryGlobal>().0.clone());
     if let Some(cmd) = registry
         .commands()
         .iter()
         .find(|c| c.id() == "system-actions")
+        .cloned()
     {
         let mut target_id = setting_id.to_string();
         for setting in corvo_system_actions::get_system_settings() {
@@ -11735,7 +11775,10 @@ fn execute_system_setting_intent(setting_id: &str, cx: &mut App) {
         }
         let result_id = format!("system-actions:setting:{target_id}");
         let ctx = ExecutionContext::default();
-        if let Ok(action) = smol::block_on(cmd.execute(&result_id, &ctx)) {
+        let action = cx
+            .background_spawn(async move { cmd.execute(&result_id, &ctx).await })
+            .await;
+        if let Ok(action) = action {
             match action {
                 Action::RunShell(shell_cmd) => {
                     // Off the main thread: run_shell waits for the child
