@@ -1,9 +1,9 @@
 cask "corvo" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.7.2"
-  sha256 arm:   "0fb805bf7a37115fe319ef1a48321a290ca5ffc67e891d1a5b99d59781869d7a",
-         intel: "0f86690cbc2a2c07523056f59929f677f9350b122701c2f535b333ff968ee3ee"
+  version "0.7.3"
+  sha256 arm:   "c26040328716ed0ce46a3bdeda0776c01717ea7a36b260485d252c71b1efb087",
+         intel: "d838479f0578edd1735217171ea23d010c49dcdfca207a8f32278eee284595ea"
 
   url "https://github.com/diegoleteliers10/corvo/releases/download/v#{version}/corvo-#{arch}-apple-darwin.dmg"
   name "Corvo"
