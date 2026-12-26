@@ -1273,6 +1273,11 @@ enum ClipboardAttemptError {
     Failed(String),
 }
 
+/// Writes text to the clipboard helper and waits for the launcher process
+/// only. `xclip` and `xsel` fork a background process that owns the X11
+/// selection until another app takes it. That child inherits stderr, so a
+/// piped stderr would keep `wait_with_output` blocked until the selection
+/// changes, freezing the launcher UI.
 fn copy_to_clipboard(
     program: &str,
     args: &[&str],
@@ -1282,7 +1287,7 @@ fn copy_to_clipboard(
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(child) => child,
@@ -1298,18 +1303,39 @@ fn copy_to_clipboard(
             .err()
             .map(|error| error.to_string())
     });
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|error| ClipboardAttemptError::Failed(error.to_string()))?;
     if let Some(error) = write_error {
         return Err(ClipboardAttemptError::Failed(error));
     }
-    if output.status.success() {
+    if status.success() {
         Ok(())
     } else {
         Err(ClipboardAttemptError::Failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            "clipboard helper exited with a non-zero status".into(),
         ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod clipboard_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn copy_returns_while_a_background_owner_holds_stderr() {
+        let start = Instant::now();
+        let result = copy_to_clipboard(
+            "sh",
+            &["-c", "(sleep 5 >&2) & cat >/dev/null"],
+            "hello",
+        );
+        assert!(result.is_ok(), "clipboard write failed: {result:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "copy waited for the background clipboard owner"
+        );
     }
 }
 
@@ -1796,13 +1822,14 @@ fn process_name(pid: u32) -> Option<String> {
 /// decides. A window the root window does not list keeps its place
 /// behind the listed ones.
 fn order_by_stacking(windows: &mut [WindowHandle], stacking: &[u64]) {
-    let position = |id: u64| {
-        stacking
-            .iter()
-            .position(|stacked| *stacked == id)
-            .unwrap_or(stacking.len())
+    let rank = |id: u64| match stacking.iter().position(|stacked| *stacked == id) {
+        // `_NET_CLIENT_LIST_STACKING` runs bottom to top, so a larger
+        // index is closer to the front.
+        Some(index) => (false, std::cmp::Reverse(index)),
+        // Unlisted windows stay behind the listed ones.
+        None => (true, std::cmp::Reverse(0)),
     };
-    windows.sort_by_key(|window| std::cmp::Reverse(position(window.id)));
+    windows.sort_by_key(|window| rank(window.id));
 }
 
 /// Parses the ids in the output of `xprop -root
