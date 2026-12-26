@@ -7390,10 +7390,20 @@ impl Launcher {
                     .selected_result()
                     .map(|result| result.id.clone())
                     .unwrap_or_default();
-                let result = ops.copy_text(&text).map_err(|error| error.to_string());
-                let notice = copy_notice(&result_id, result, "text");
-                self.dismiss(window);
-                show_action_toast(notice, cx);
+                // The clipboard helper can hold the X11 selection in a
+                // background child, so keep the copy off the UI thread.
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { ops.copy_text(&text) })
+                        .await
+                        .map_err(|error| error.to_string());
+                    let notice = copy_notice(&result_id, result, "text");
+                    let _ = this.update_in(cx, |launcher, window, cx| {
+                        launcher.dismiss(window);
+                        show_action_toast(notice, cx);
+                    });
+                })
+                .detach();
             }
             Ok(Action::PasteText(text)) => {
                 let result_id = self
@@ -7422,8 +7432,15 @@ impl Launcher {
                     })
                     .detach();
                 } else {
-                    let result = ops.copy_text(&text).map_err(|error| error.to_string());
-                    show_action_toast(copy_notice(&result_id, result, "text"), cx);
+                    cx.spawn(async move |_, cx| {
+                        let result = cx
+                            .background_spawn(async move { ops.copy_text(&text) })
+                            .await
+                            .map_err(|error| error.to_string());
+                        let notice = copy_notice(&result_id, result, "text");
+                        cx.update(|cx| show_action_toast(notice, cx));
+                    })
+                    .detach();
                 }
             }
             Ok(Action::CopyImage(path)) => {
@@ -7515,10 +7532,19 @@ impl Launcher {
                         .selected_result()
                         .map(|result| result.id.clone())
                         .unwrap_or_default();
-                    let result = ops.copy_text(text).map_err(|error| error.to_string());
-                    let notice = copy_notice(&result_id, result, "text");
-                    self.dismiss(window);
-                    show_action_toast(notice, cx);
+                    let text = text.to_string();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = cx
+                            .background_spawn(async move { ops.copy_text(&text) })
+                            .await
+                            .map_err(|error| error.to_string());
+                        let notice = copy_notice(&result_id, result, "text");
+                        let _ = this.update_in(cx, |launcher, window, cx| {
+                            launcher.dismiss(window);
+                            show_action_toast(notice, cx);
+                        });
+                    })
+                    .detach();
                 } else if let Some(id) = msg.strip_prefix("note-delete:") {
                     // Notes namespace, checked before the clipboard's
                     // `delete:` so the two never collide.
