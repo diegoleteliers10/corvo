@@ -22,8 +22,8 @@ use gpui::{
     uniform_list, AnyElement, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, Div,
     FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent,
     ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Size, Stateful,
-    Styled, Subscription, TextOverflow, TextRun, UniformList, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Styled, Subscription, Task, TextOverflow, TextRun, UniformList, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use smol::channel::Receiver;
 
@@ -273,6 +273,18 @@ fn apply_result_preferences(
             .into_iter()
             .map(|idx| slots[idx].take().expect("each index appears once")),
     );
+}
+
+/// Runs one command's search on the background executor. The caller stores
+/// the awaiting foreground task, so dropping a stale refresh cancels it.
+async fn search_off_thread(
+    cx: &mut AsyncApp,
+    command: std::sync::Arc<dyn corvo_core::Command>,
+    query: String,
+    ctx: SearchContext,
+) -> Vec<SearchResult> {
+    cx.background_spawn(async move { command.search(&query, &ctx).await })
+        .await
 }
 
 fn cached_query_results(
@@ -1308,6 +1320,8 @@ pub struct Launcher {
     results: Vec<SearchResult>,
     selected: usize,
     search_seq: u64,
+    /// The active page search. Replacing it cancels the stale refresh.
+    search_task: Option<Task<()>>,
     results_scroll_handle: ScrollHandle,
     emoji_scroll_handle: ScrollHandle,
     clipboard_scroll_handle: UniformListScrollHandle,
@@ -1843,6 +1857,7 @@ impl Launcher {
             results: cached_initial_results().as_ref().clone(),
             selected: 0,
             search_seq: 0,
+            search_task: None,
             results_scroll_handle: ScrollHandle::new(),
             emoji_scroll_handle: ScrollHandle::new(),
             clipboard_scroll_handle: UniformListScrollHandle::new(),
@@ -1983,7 +1998,9 @@ impl Launcher {
 
     fn start_cursor_blink(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
-            smol::Timer::after(std::time::Duration::from_millis(530)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(530))
+                .await;
             let res = this.update(cx, |launcher, cx| {
                 launcher.cursor_visible = !launcher.cursor_visible;
                 cx.notify();
@@ -3296,13 +3313,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 100,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("calculator-page:{query}");
-            let results = command.search(&raw_query, &ctx).await;
+            let results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 100,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::CalculatorHistory {
                     launcher.results = results;
@@ -3314,8 +3336,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn open_files_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4373,7 +4394,7 @@ impl Launcher {
         self.search_seq += 1;
         let seq = self.search_seq;
         let search_settings = settings.clone();
-        cx.spawn(async move |this, cx| {
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let ctx = SearchContext {
                 max_results,
                 store: Some(launcher_store),
@@ -4393,6 +4414,7 @@ impl Launcher {
                 })
                 .collect();
             let search_count = searchable.len();
+            let mut searches: Vec<Task<()>> = Vec::with_capacity(search_count);
             let (sender, receiver) = smol::channel::unbounded();
             for command in searchable {
                 let sender = sender.clone();
@@ -4409,7 +4431,7 @@ impl Launcher {
                     query.clone()
                 };
                 let ctx = ctx.clone();
-                smol::spawn(async move {
+                searches.push(cx.background_spawn(async move {
                     let mut results = command.search(&search_query, &ctx).await;
                     if search_command_menu {
                         let has_exact_word_match = results.iter().any(|result| {
@@ -4433,15 +4455,16 @@ impl Launcher {
                         });
                     }
                     let _ = sender.send(results).await;
-                })
-                .detach();
+                }));
             }
             drop(sender);
 
             let mut results = Vec::new();
             let mut received = 0;
             // Aggregation window: wait up to 20ms for all in-memory commands to complete
-            let mut timer = smol::Timer::after(std::time::Duration::from_millis(20));
+            let mut timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(20));
             let mut timed_out = false;
 
             while received < search_count && !timed_out {
@@ -4564,8 +4587,7 @@ impl Launcher {
             }
             finish(&mut results);
             publish(results);
-        })
-        .detach();
+        }));
     }
 
     fn refresh_emoji(&mut self, cx: &mut Context<Self>) {
@@ -4589,13 +4611,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 1071,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("emoji-page:{query}");
-            let mut results = command.search(&raw_query, &ctx).await;
+            let mut results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 1071,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             if let Some(cat) = selected_category {
                 results.retain(|r| r.subtitle.as_deref() == Some(cat));
             }
@@ -4607,8 +4634,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -4638,13 +4664,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 100,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("clipboard-page:filter={filter_name}:{query}");
-            let results = command.search(&raw_query, &ctx).await;
+            let results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 100,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Clipboard {
                     launcher.results = results;
@@ -4663,8 +4694,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// The downscaled preview of a clipboard image, decoded in the
@@ -4753,8 +4783,10 @@ impl Launcher {
                 return;
             }
             let index = self.file_index.clone();
-            cx.spawn(async move |this, cx| {
-                smol::Timer::after(std::time::Duration::from_millis(40)).await;
+            self.search_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
                 let Ok(is_current) = this.read_with(cx, |launcher, _| {
                     launcher.page == LauncherPage::Files && launcher.search_seq == seq
                 }) else {
@@ -4770,8 +4802,7 @@ impl Launcher {
                         launcher.set_file_results(results, cx);
                     }
                 });
-            })
-            .detach();
+            }));
             return;
         }
 
@@ -4905,12 +4936,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&query, &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                query,
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq
                     && launcher.page == LauncherPage::Brew
@@ -4934,8 +4970,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_text(&mut self, cx: &mut Context<Self>) {
@@ -4955,12 +4990,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&format!("text-page:{input}"), &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("text-page:{input}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Text {
                     launcher.results = results;
@@ -4972,8 +5012,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_notes(&mut self, cx: &mut Context<Self>) {
@@ -4990,12 +5029,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&format!("notes-page:{filter}"), &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("notes-page:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Notes {
                     launcher.results = results;
@@ -5007,8 +5051,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Warms one browser's tab cache off the search path, then runs
@@ -5049,14 +5092,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("{}-page:{filter}", browser.spec().id), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("{}-page:{filter}", browser.spec().id),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq
                     && launcher.page == LauncherPage::Browser(browser)
@@ -5070,8 +5116,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Opens a declarative extension page: the command id names the
@@ -5124,9 +5169,11 @@ impl Launcher {
         let query = self.query.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
-                smol::Timer::after(std::time::Duration::from_millis(400)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
                 let still_current = this
                     .update(cx, |launcher, _| launcher.search_seq == seq)
                     .unwrap_or(false);
@@ -5155,8 +5202,7 @@ impl Launcher {
                     None => launcher.open_root_page_from_extension(cx),
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Stores the view, resets per-view token state, and repaints.
@@ -6178,14 +6224,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("kill-process-page:ports:{filter}"), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("kill-process-page:ports:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Ports {
                     launcher.results = results;
@@ -6197,8 +6246,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_processes(&mut self, cx: &mut Context<Self>) {
@@ -6218,14 +6266,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("kill-process-page:processes:{filter}"), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("kill-process-page:processes:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Processes {
                     launcher.results = results;
@@ -6237,8 +6288,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Opens the actions menu for the selected result, or closes it.
