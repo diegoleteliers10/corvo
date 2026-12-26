@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use corvo_core::{
-    search_match_score, Action, Command, CommandError, ExecutionContext, Icon, SearchContext,
-    SearchResult,
+    phosphor_svgs, search_match_score, Action, ActionGroup, Command, CommandAction, CommandError,
+    ExecutionContext, Icon, SearchContext, SearchResult,
 };
 use corvo_ext::cache::TtlCache;
 use corvo_ext::list::ListItem;
@@ -120,6 +120,33 @@ impl Command for MenuSearchCommand {
 
     fn priority(&self) -> u8 {
         45
+    }
+
+    fn actions(&self, result_id: &str) -> Vec<CommandAction> {
+        let Some(raw) = result_id.strip_prefix(&format!("{ID}:")) else {
+            return Vec::new();
+        };
+        if raw == "navigation-off" || raw == "accessibility" || raw == "unavailable" {
+            return vec![CommandAction {
+                id: "menu-search:settings".into(),
+                label: "Navigation Settings".into(),
+                action: Action::OpenSettings,
+                icon: Icon::Svg(phosphor_svgs::style::regular::GEAR),
+                group: ActionGroup::Section,
+                hotkey: Some("cmd+,"),
+            }];
+        }
+        if raw == "no-filter-match" {
+            return Vec::new();
+        }
+        vec![CommandAction {
+            id: "menu-search:copy-path".into(),
+            label: "Copy Menu Path".into(),
+            action: Action::Copy(raw.replace(PATH_SEPARATOR, " > ")),
+            icon: Icon::Svg(phosphor_svgs::style::regular::COPY),
+            group: ActionGroup::Standard,
+            hotkey: None,
+        }]
     }
 
     async fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchResult> {

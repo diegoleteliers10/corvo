@@ -4,8 +4,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use corvo_core::{
-    search_match_score, Action, Command, CommandError, ExecutionContext, Icon, SearchContext,
-    SearchResult,
+    phosphor_svgs, search_match_score, Action, ActionGroup, Command, CommandAction, CommandError,
+    ExecutionContext, Icon, SearchContext, SearchResult,
 };
 
 const MAX_VISITED_ENTRIES: usize = 20_000;
@@ -23,6 +23,34 @@ impl Command for FileSearchCommand {
 
     fn keywords(&self) -> &'static [&'static str] {
         &["file", "files", "find", "documents"]
+    }
+
+    fn actions(&self, result_id: &str) -> Vec<CommandAction> {
+        let Some(path) = result_id.strip_prefix("file-search:") else {
+            return Vec::new();
+        };
+        if path.is_empty() {
+            return Vec::new();
+        }
+        let path = PathBuf::from(path);
+        vec![
+            CommandAction {
+                id: "file-search:reveal".into(),
+                label: "Reveal in File Manager".into(),
+                action: Action::RevealInFileManager(path.clone()),
+                icon: Icon::Svg(phosphor_svgs::style::regular::FOLDER_OPEN),
+                group: ActionGroup::Standard,
+                hotkey: None,
+            },
+            CommandAction {
+                id: "file-search:info".into(),
+                label: "File Info".into(),
+                action: Action::ShowFileInfo(path),
+                icon: Icon::Svg(phosphor_svgs::style::regular::INFO),
+                group: ActionGroup::Standard,
+                hotkey: None,
+            },
+        ]
     }
 
     async fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchResult> {

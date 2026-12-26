@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use corvo_core::{
-    search_match_score, Action, Command, CommandError, ExecutionContext, Icon, SearchAccessory,
-    SearchContext, SearchResult, WindowRef,
+    phosphor_svgs, search_match_score, Action, ActionGroup, Command, CommandAction, CommandError,
+    ExecutionContext, Icon, SearchAccessory, SearchContext, SearchResult, WindowRef,
 };
 use corvo_ext::cache::TtlCache;
 use corvo_ext::list::ListItem;
@@ -469,6 +469,30 @@ impl Command for SwitchWindowsCommand {
     /// would grow the frecency store without ever helping a later search.
     fn records_frecency(&self) -> bool {
         false
+    }
+
+    fn actions(&self, result_id: &str) -> Vec<CommandAction> {
+        if !result_id.starts_with("switch-windows:") {
+            return Vec::new();
+        }
+        vec![
+            CommandAction {
+                id: "switch-windows:reverse".into(),
+                label: "Reverse Window Order".into(),
+                action: Action::OpenLauncherWithQuery("switch sort:oldest ".into()),
+                icon: Icon::Svg(phosphor_svgs::style::regular::ARROW_COUNTER_CLOCKWISE),
+                group: ActionGroup::Section,
+                hotkey: Some("cmd+shift+r"),
+            },
+            CommandAction {
+                id: "switch-windows:settings".into(),
+                label: "Navigation Settings".into(),
+                action: Action::OpenSettings,
+                icon: Icon::Svg(phosphor_svgs::style::regular::GEAR),
+                group: ActionGroup::Section,
+                hotkey: Some("cmd+,"),
+            },
+        ]
     }
 
     async fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchResult> {

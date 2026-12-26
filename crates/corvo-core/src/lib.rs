@@ -204,6 +204,15 @@ pub enum Action {
         metadata: Vec<Metadata>,
     },
     CloseWindow,
+    Quit,
+    OpenSettings,
+    /// Re-opens the launcher with a different query, for example a
+    /// reversed window list or a page filter.
+    OpenLauncherWithQuery(String),
+    /// Reveals a path in the platform's file manager.
+    RevealInFileManager(PathBuf),
+    /// Opens file properties or information for a path.
+    ShowFileInfo(PathBuf),
     TileWindow(String),
     AdjustBrightness(f32),
     AdjustVolume(f32),
@@ -234,6 +243,8 @@ pub struct CommandAction {
 pub enum ActionGroup {
     /// The action `execute` runs; sits first with the ↵ hint.
     Primary,
+    /// Actions for the current page or section, below the primary action.
+    Section,
     /// Extra actions below the primary section.
     Standard,
     /// Removal-class actions; the UI renders them apart, in red.

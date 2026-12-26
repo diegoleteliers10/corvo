@@ -230,6 +230,40 @@ impl PlatformOps for LinuxPlatform {
     }
 }
 
+/// Reveals a path in the desktop file manager. The caller runs this off
+/// the UI thread.
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let directory = path.parent().unwrap_or(path);
+    for program in ["xdg-open", "gio", "nautilus", "thunar", "dolphin"] {
+        let args: &[&OsStr] = match program {
+            "gio" => &[OsStr::new("open"), directory.as_os_str()],
+            _ => &[directory.as_os_str()],
+        };
+        match Command::new(program).args(args).status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => return Err(format!("{program} exited with {status}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    }
+    Err("no desktop file manager was found".into())
+}
+
+/// Opens file properties when available, or reveals the parent folder.
+pub(crate) fn show_file_info(path: &Path) -> Result<(), String> {
+    match Command::new("gio")
+        .arg("properties")
+        .arg(path)
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => return Err(format!("gio properties exited with {status}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("gio properties: {error}")),
+    }
+    reveal_in_file_manager(path)
+}
+
 pub fn supports_app_uninstall_path(path: &Path) -> bool {
     linux_uninstall_target(path).is_some()
 }

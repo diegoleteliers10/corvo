@@ -875,52 +875,6 @@ impl Render for ActionToast {
     }
 }
 
-/// Reveals a file in Finder, or opens its info window. Waits for the
-/// helper to exit, so callers run it on the background executor.
-fn reveal_in_finder(
-    path: &std::path::Path,
-    reveal: bool,
-) -> std::io::Result<std::process::ExitStatus> {
-    if reveal {
-        std::process::Command::new("open").arg("-R").arg(path).status()
-    } else {
-        std::process::Command::new("osascript")
-            .arg("-e")
-            .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
-            .arg(path.as_os_str())
-            .status()
-    }
-}
-
-/// The toast for a Finder reveal, from the helper's exit status.
-fn finder_notice(
-    result: std::io::Result<std::process::ExitStatus>,
-    file_name: &str,
-    reveal: bool,
-) -> ToastNotice {
-    match result {
-        Ok(status) if status.success() => ToastNotice::success(
-            ToastCategory::Uninstallation,
-            if reveal {
-                "Showing in Finder"
-            } else {
-                "Showing file info"
-            },
-            file_name,
-        ),
-        Ok(status) => ToastNotice::failure(
-            ToastCategory::Uninstallation,
-            "Could not open Finder action",
-            format!("Exit code {}", status.code().unwrap_or(-1)),
-        ),
-        Err(error) => ToastNotice::failure(
-            ToastCategory::Uninstallation,
-            "Could not open Finder action",
-            error.to_string(),
-        ),
-    }
-}
-
 fn show_action_toast(notice: ToastNotice, cx: &mut App) {
     if let Some(handle) = cx.try_global::<ToastWindowGlobal>().map(|global| global.0) {
         if cx.windows().contains(&handle.into()) {
@@ -6380,6 +6334,115 @@ impl Launcher {
         }));
     }
 
+    /// The title shown at the top of the actions menu when no row is
+    /// selected.
+    fn actions_page_title(&self) -> String {
+        if self.query.to_ascii_lowercase().starts_with("menu") {
+            return "Menu Bar".into();
+        }
+        if self.query.to_ascii_lowercase().starts_with("switch") {
+            return "Switch Windows".into();
+        }
+        match self.page {
+            LauncherPage::Root => "Search".into(),
+            LauncherPage::Emoji => "Emoji & Symbols".into(),
+            LauncherPage::Clipboard => "Clipboard History".into(),
+            LauncherPage::Files => "File Search".into(),
+            LauncherPage::Brew => "Homebrew".into(),
+            LauncherPage::Text => "Text Utilities".into(),
+            LauncherPage::Notes => "Notes".into(),
+            LauncherPage::CalculatorHistory => "Calculator History".into(),
+            LauncherPage::Browser(browser) => browser.spec().name.to_string(),
+            LauncherPage::Ports => "Port Manager".into(),
+            LauncherPage::Processes => "Process Manager".into(),
+            LauncherPage::Uninstaller => "Uninstaller".into(),
+            LauncherPage::Extension(_) => "Extension".into(),
+        }
+    }
+
+    /// Contextual actions for the active page or scoped section. They are
+    /// OS-independent and work whether or not a row is selected.
+    fn section_actions(&self, no_selection: bool) -> Vec<CommandAction> {
+        use corvo_core::{ActionGroup, CommandAction, Icon};
+        let svg = |path: &'static str| Icon::Svg(path);
+        let mut out = Vec::new();
+        let mut push = |id: &str,
+                        label: &str,
+                        action: Action,
+                        icon: Icon,
+                        group: ActionGroup,
+                        hotkey: Option<&'static str>| {
+            out.push(CommandAction {
+                id: id.into(),
+                label: label.into(),
+                action,
+                icon,
+                group,
+                hotkey,
+            });
+        };
+
+        let query = self.query.to_ascii_lowercase();
+        if query.starts_with("switch") {
+            push(
+                "section:switch-reverse",
+                "Reverse Window Order",
+                Action::OpenLauncherWithQuery("switch sort:oldest ".into()),
+                svg(phosphor_svgs::style::regular::ARROW_COUNTER_CLOCKWISE),
+                ActionGroup::Section,
+                Some("cmd+shift+r"),
+            );
+        }
+        if query.starts_with("switch") || query.starts_with("menu") || no_selection {
+            push(
+                "section:open-settings",
+                "Open Settings",
+                Action::OpenSettings,
+                svg(phosphor_svgs::style::regular::GEAR),
+                ActionGroup::Section,
+                Some("cmd+,"),
+            );
+        }
+        if no_selection && self.page == LauncherPage::Root && !query.starts_with("switch") && !query.starts_with("menu") {
+            push(
+                "section:quit",
+                "Quit Corvo",
+                Action::Quit,
+                svg(phosphor_svgs::style::regular::X),
+                ActionGroup::Destructive,
+                Some("cmd+q"),
+            );
+        }
+        match self.page {
+            LauncherPage::Clipboard => push(
+                "section:clear-clipboard",
+                "Clear Clipboard History",
+                Action::ShowToast("clear".into()),
+                svg(phosphor_svgs::style::regular::TRASH),
+                ActionGroup::Destructive,
+                None,
+            ),
+            LauncherPage::CalculatorHistory => push(
+                "section:clear-calculator",
+                "Clear Calculator History",
+                Action::ShowToast("clear-calculator-history".into()),
+                svg(phosphor_svgs::style::regular::TRASH),
+                ActionGroup::Destructive,
+                None,
+            ),
+            LauncherPage::Files | LauncherPage::Emoji | LauncherPage::Brew | LauncherPage::Text | LauncherPage::Notes | LauncherPage::Ports | LauncherPage::Processes | LauncherPage::Browser(_) | LauncherPage::Extension(_) if no_selection => push(
+                "section:open-settings",
+                "Open Settings",
+                Action::OpenSettings,
+                svg(phosphor_svgs::style::regular::GEAR),
+                ActionGroup::Section,
+                Some("cmd+,"),
+            ),
+            _ => {}
+        }
+        out
+    }
+
     /// Opens the actions menu for the selected result, or closes it.
     fn toggle_actions(&mut self, cx: &mut Context<Self>) {
         self.burger_menu_open = false;
@@ -6449,66 +6512,82 @@ impl Launcher {
             cx.notify();
             return;
         }
-        let (result_id, title, command_id) = match self.selected_result() {
-            Some(result) => (
-                result.id.clone(),
-                result.title.clone(),
-                result.id.split(':').next().unwrap_or_default().to_string(),
-            ),
-            None => return,
-        };
-        let Some(command) = self
-            .registry
-            .commands()
-            .iter()
-            .find(|command| command.id() == command_id)
-            .cloned()
-        else {
-            return;
-        };
-        let mut actions = command.actions(&result_id);
-        let settings = corvo_config::Settings::load();
-        let config = settings
-            .result_item(&result_id, &title)
-            .cloned()
-            .unwrap_or_default();
-        let favorite = settings.result_is_favorite(&result_id);
-        actions.push(CommandAction {
-            id: "launcher:favorite".into(),
-            label: if favorite {
-                "Remove from Favorites".into()
-            } else {
-                "Add to Favorites".into()
-            },
-            action: Action::SetResultFavorite {
-                result_id: result_id.clone(),
-                title: title.clone(),
-                favorite: !favorite,
-            },
-            icon: Icon::Svg(corvo_core::phosphor_svgs::style::regular::STAR),
-            group: corvo_core::ActionGroup::Standard,
-            hotkey: Some("shift+cmd+f"),
-        });
-        actions.push(CommandAction {
-            id: "launcher:hide".into(),
-            label: if config.hidden {
-                "Show in Search".into()
-            } else {
-                "Hide from Search".into()
-            },
-            action: Action::SetResultHidden {
-                result_id: result_id.clone(),
-                title: title.clone(),
-                hidden: !config.hidden,
-            },
-            icon: Icon::Svg(corvo_core::phosphor_svgs::style::regular::EYE_SLASH),
-            group: corvo_core::ActionGroup::Standard,
-            hotkey: Some("shift+cmd+h"),
-        });
+        let mut actions = Vec::new();
+        let mut title = String::new();
+        let mut selected = None;
+        if let Some(result) = self.selected_result() {
+            title = result.title.clone();
+            let result_id = result.id.clone();
+            let command_id = result_id.split(':').next().unwrap_or_default();
+            if let Some(command) = self
+                .registry
+                .commands()
+                .iter()
+                .find(|command| command.id() == command_id)
+                .cloned()
+            {
+                actions.extend(command.actions(&result_id));
+            }
+            selected = Some(result_id);
+        }
+        actions.extend(self.section_actions(selected.is_none()));
+        if let Some(result_id) = &selected {
+            let settings = corvo_config::Settings::load();
+            let config = settings
+                .result_item(result_id, &title)
+                .cloned()
+                .unwrap_or_default();
+            let favorite = settings.result_is_favorite(result_id);
+            actions.push(CommandAction {
+                id: "launcher:favorite".into(),
+                label: if favorite {
+                    "Remove from Favorites".into()
+                } else {
+                    "Add to Favorites".into()
+                },
+                action: Action::SetResultFavorite {
+                    result_id: result_id.clone(),
+                    title: title.clone(),
+                    favorite: !favorite,
+                },
+                icon: Icon::Svg(corvo_core::phosphor_svgs::style::regular::STAR),
+                group: corvo_core::ActionGroup::Standard,
+                hotkey: Some("shift+cmd+f"),
+            });
+            actions.push(CommandAction {
+                id: "launcher:hide".into(),
+                label: if config.hidden {
+                    "Show in Search".into()
+                } else {
+                    "Hide from Search".into()
+                },
+                action: Action::SetResultHidden {
+                    result_id: result_id.clone(),
+                    title: title.clone(),
+                    hidden: !config.hidden,
+                },
+                icon: Icon::Svg(corvo_core::phosphor_svgs::style::regular::EYE_SLASH),
+                group: corvo_core::ActionGroup::Standard,
+                hotkey: Some("shift+cmd+h"),
+            });
+            if !actions.iter().any(|action| {
+                matches!(action.action, Action::Copy(_) | Action::PasteText(_))
+            }) {
+                actions.push(CommandAction {
+                    id: "launcher:copy-title".into(),
+                    label: "Copy Title".into(),
+                    action: Action::Copy(title.clone()),
+                    icon: Icon::Svg(corvo_core::phosphor_svgs::style::regular::COPY),
+                    group: corvo_core::ActionGroup::Standard,
+                    hotkey: None,
+                });
+            }
+        }
         actions.sort_by_key(|action| match action.group {
             corvo_core::ActionGroup::Primary => 0,
-            corvo_core::ActionGroup::Standard => 1,
-            corvo_core::ActionGroup::Destructive => 2,
+            corvo_core::ActionGroup::Section => 1,
+            corvo_core::ActionGroup::Standard => 2,
+            corvo_core::ActionGroup::Destructive => 3,
         });
         let target = self.previous_app_name.as_deref().unwrap_or("Active App");
         for act in &mut actions {
@@ -6520,7 +6599,11 @@ impl Launcher {
             return;
         }
         self.actions = actions;
-        self.actions_title = title;
+        self.actions_title = if title.is_empty() {
+            self.actions_page_title()
+        } else {
+            title
+        };
         self.actions_filter = String::new();
         self.action_selected = 0;
         self.actions_open = true;
@@ -6762,12 +6845,34 @@ impl Launcher {
                             .and_then(|name| name.to_str())
                             .unwrap_or("Selected file")
                             .to_string();
-                        // The helper waits for Finder, so it leaves the UI thread.
+                        // The file manager helper can block, so it leaves
+                        // the UI thread on every platform.
                         cx.spawn(async move |_, cx| {
-                            let status = cx
-                                .background_spawn(async move { reveal_in_finder(&path, reveal) })
+                            let result = cx
+                                .background_spawn(async move {
+                                    if reveal {
+                                        corvo_platform::reveal_in_file_manager(&path)
+                                    } else {
+                                        corvo_platform::show_file_info(&path)
+                                    }
+                                })
                                 .await;
-                            let notice = finder_notice(status, &file_name, reveal);
+                            let notice = match result {
+                                Ok(()) => ToastNotice::success(
+                                    ToastCategory::Uninstallation,
+                                    if reveal {
+                                        file_manager_label("Showing in")
+                                    } else {
+                                        format!("Showing info in {}", file_manager())
+                                    },
+                                    file_name,
+                                ),
+                                Err(error) => ToastNotice::failure(
+                                    ToastCategory::Uninstallation,
+                                    "Could not open file manager action",
+                                    error,
+                                ),
+                            };
                             cx.update(|cx| show_action_toast(notice, cx));
                         })
                         .detach();
@@ -7120,6 +7225,49 @@ impl Launcher {
             Ok(Action::Copy(entry.text))
         };
         self.perform(action, window, cx);
+    }
+
+    /// Opens the platform's file manager for a path, off the UI thread.
+    fn open_in_file_manager(
+        &self,
+        path: std::path::PathBuf,
+        info: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Selected file")
+            .to_string();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if info {
+                        corvo_platform::show_file_info(&path)
+                    } else {
+                        corvo_platform::reveal_in_file_manager(&path)
+                    }
+                })
+                .await;
+            let notice = match result {
+                Ok(()) => ToastNotice::success(
+                    ToastCategory::General,
+                    if info {
+                        format!("Showing info in {}", file_manager())
+                    } else {
+                        file_manager_label("Showing in")
+                    },
+                    label,
+                ),
+                Err(error) => ToastNotice::failure(
+                    ToastCategory::General,
+                    "Could not open file manager action",
+                    error,
+                ),
+            };
+            cx.update(|cx| show_action_toast(notice, cx));
+        })
+        .detach();
     }
 
     fn perform(
@@ -7665,6 +7813,19 @@ impl Launcher {
                         ),
                     };
                     show_action_toast(notice, cx);
+                } else if msg == "clear-calculator-history" {
+                    corvo_calculator::history::clear();
+                    if self.page == LauncherPage::CalculatorHistory {
+                        self.refresh_calculator_history(cx);
+                    }
+                    show_action_toast(
+                        ToastNotice::success(
+                            ToastCategory::General,
+                            "Calculator history cleared",
+                            "Stored calculations were removed",
+                        ),
+                        cx,
+                    );
                 } else if msg == "Clipboard History" {
                     self.open_clipboard_page(window, cx);
                 } else if msg == "Search Emoji & Symbols" {
@@ -7802,6 +7963,21 @@ impl Launcher {
                 .detach();
             }
             Ok(Action::CloseWindow) => self.dismiss(window),
+            Ok(Action::Quit) => {
+                self.dismiss(window);
+                std::process::exit(0);
+            }
+            Ok(Action::OpenSettings) => {
+                self.dismiss(window);
+                open_settings(cx);
+            }
+            Ok(Action::OpenLauncherWithQuery(query)) => {
+                open_launcher_with_query(&query, cx);
+            }
+            Ok(Action::RevealInFileManager(path)) => {
+                self.open_in_file_manager(path, false, cx)
+            }
+            Ok(Action::ShowFileInfo(path)) => self.open_in_file_manager(path, true, cx),
             Err(error) => {
                 let category = self
                     .selected_result()

@@ -741,6 +741,25 @@ impl PlatformOps for WindowsPlatform {
     }
 }
 
+/// Reveals a path in Explorer. The caller runs this off the UI thread.
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let target = format!(" /select,{}", path.display());
+    let status = Command::new("explorer")
+        .arg(&target)
+        .status()
+        .map_err(|error| format!("could not open Explorer: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Explorer exited with {status}"))
+    }
+}
+
+/// Selects the path in Explorer, which exposes its properties pane.
+pub(crate) fn show_file_info(path: &Path) -> Result<(), String> {
+    reveal_in_file_manager(path)
+}
+
 pub fn append_start_apps(apps: &mut Vec<AppEntry>) {
     let shortcut_names: HashSet<String> = apps
         .iter()

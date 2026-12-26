@@ -7,8 +7,8 @@
 //! search immediately; the dedicated page shows the now-playing view.
 
 use corvo_core::{
-    phosphor_svgs, Action, Command, CommandError, ExecutionContext, Icon, PageView, SearchContext,
-    SearchResult, Tone,
+    phosphor_svgs, Action, ActionGroup, Command, CommandAction, CommandError, ExecutionContext,
+    Icon, NativeAction, PageView, SearchContext, SearchResult, Tone,
 };
 pub use corvo_platform::NowPlaying;
 
@@ -245,6 +245,38 @@ impl Command for MediaControlCommand {
             },
         ]);
         Some(builder.build())
+    }
+
+    fn actions(&self, result_id: &str) -> Vec<CommandAction> {
+        if !result_id.starts_with("media:") {
+            return Vec::new();
+        }
+        vec![
+            CommandAction {
+                id: "media:action-play-pause".into(),
+                label: "Play / Pause".into(),
+                action: Action::RunNative(NativeAction::MediaPlayPause),
+                icon: Icon::Svg(phosphor_svgs::style::regular::PLAY),
+                group: ActionGroup::Standard,
+                hotkey: None,
+            },
+            CommandAction {
+                id: "media:action-next".into(),
+                label: "Next Track".into(),
+                action: Action::RunNative(NativeAction::MediaNextTrack),
+                icon: Icon::Svg(phosphor_svgs::style::regular::SKIP_FORWARD),
+                group: ActionGroup::Standard,
+                hotkey: None,
+            },
+            CommandAction {
+                id: "media:action-previous".into(),
+                label: "Previous Track".into(),
+                action: Action::RunNative(NativeAction::MediaPreviousTrack),
+                icon: Icon::Svg(phosphor_svgs::style::regular::SKIP_BACK),
+                group: ActionGroup::Standard,
+                hotkey: None,
+            },
+        ]
     }
 
     async fn search(&self, query: &str, _ctx: &SearchContext) -> Vec<SearchResult> {

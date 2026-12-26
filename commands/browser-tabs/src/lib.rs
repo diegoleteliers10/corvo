@@ -18,8 +18,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use corvo_core::{
-    phosphor_svgs, search_match_score, Action, Command, CommandError, ExecutionContext, Icon,
-    SearchContext, SearchResult,
+    phosphor_svgs, search_match_score, Action, ActionGroup, Command, CommandAction, CommandError,
+    ExecutionContext, Icon, SearchContext, SearchResult,
 };
 pub use corvo_platform::AppleScriptFocus;
 pub use corvo_platform::BrowserTab as Tab;
@@ -518,6 +518,34 @@ macro_rules! browser_command {
 
             fn priority(&self) -> u8 {
                 60
+            }
+
+            fn actions(&self, result_id: &str) -> Vec<CommandAction> {
+                let url = result_id
+                    .split_once(":tab:")
+                    .or_else(|| result_id.split_once(":bookmark:"))
+                    .map(|(_, url)| url);
+                let Some(url) = url else {
+                    return Vec::new();
+                };
+                vec![
+                    CommandAction {
+                        id: "browser:copy-url".into(),
+                        label: "Copy URL".into(),
+                        action: Action::Copy(url.to_owned()),
+                        icon: Icon::Svg(phosphor_svgs::style::regular::COPY),
+                        group: ActionGroup::Standard,
+                        hotkey: None,
+                    },
+                    CommandAction {
+                        id: "browser:open-url".into(),
+                        label: "Open in Default Browser".into(),
+                        action: Action::OpenUrl(url.to_owned()),
+                        icon: Icon::Svg(phosphor_svgs::style::regular::ARROW_SQUARE_OUT),
+                        group: ActionGroup::Standard,
+                        hotkey: None,
+                    },
+                ]
             }
 
             async fn search(&self, query: &str, ctx: &SearchContext) -> Vec<SearchResult> {

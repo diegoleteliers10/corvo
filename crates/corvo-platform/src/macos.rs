@@ -1172,6 +1172,35 @@ pub(crate) fn perform_menu_item(pid: i32, path: &[String]) -> Result<(), String>
     }
 }
 
+/// Reveals a path in Finder. The caller runs this off the UI thread.
+pub(crate) fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    let status = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map_err(|error| format!("could not open Finder: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Finder exited with {status}"))
+    }
+}
+
+/// Opens the Finder info window for a path. The caller runs this off the UI thread.
+pub(crate) fn show_file_info(path: &std::path::Path) -> Result<(), String> {
+    let status = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
+        .arg(path.as_os_str())
+        .status()
+        .map_err(|error| format!("could not open Finder info: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Finder info exited with {status}"))
+    }
+}
+
 /// Queries whether the process is trusted for macOS Accessibility.
 /// If `prompt` is true, displays the system permission dialog when untrusted.
 pub fn is_accessibility_trusted(prompt: bool) -> bool {

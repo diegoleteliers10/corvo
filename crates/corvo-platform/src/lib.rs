@@ -582,6 +582,36 @@ pub fn perform_menu_item(pid: i32, path: &[String]) -> Result<(), String> {
     }
 }
 
+/// Reveals a path in the platform's file manager.
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return macos::reveal_in_file_manager(path);
+    #[cfg(target_os = "windows")]
+    return windows::reveal_in_file_manager(path);
+    #[cfg(target_os = "linux")]
+    return linux::reveal_in_file_manager(path);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("file manager reveal is not supported on this platform".into())
+    }
+}
+
+/// Shows file properties or information in the platform's file manager.
+pub fn show_file_info(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return macos::show_file_info(path);
+    #[cfg(target_os = "windows")]
+    return windows::show_file_info(path);
+    #[cfg(target_os = "linux")]
+    return linux::show_file_info(path);
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("file properties are not supported on this platform".into())
+    }
+}
+
 /// Queries whether the process has macOS Accessibility permissions.
 pub fn is_accessibility_trusted(_prompt: bool) -> bool {
     #[cfg(target_os = "macos")]
