@@ -542,6 +542,46 @@ pub async fn auto_paste(_target_pid: i32, text: &str) -> PlatformResult<()> {
     Err(PlatformError::Unsupported("auto_paste".into()))
 }
 
+/// One pressable item of the frontmost app's menu bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub pid: i32,
+    pub app_name: String,
+    /// Title path from the menu bar item down to this item, for example
+    /// `["File", "Export As", "PDF"]`.
+    pub path: Vec<String>,
+}
+
+/// What the menu bar search can offer right now.
+#[derive(Clone, Debug)]
+pub enum MenuSnapshot {
+    Items(Vec<MenuEntry>),
+    AccessibilityNeeded,
+    Unavailable(String),
+}
+
+/// Reads the menu bar of the frontmost app through Accessibility.
+pub fn menu_bar_items() -> MenuSnapshot {
+    #[cfg(target_os = "macos")]
+    return macos::menu_bar_items();
+    #[cfg(not(target_os = "macos"))]
+    return MenuSnapshot::Unavailable(
+        "menu bar search requires macOS Accessibility".into(),
+    );
+}
+
+/// Presses one menu item by its title path. The caller must be on the
+/// main thread on macOS.
+pub fn perform_menu_item(pid: i32, path: &[String]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return macos::perform_menu_item(pid, path);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, path);
+        Err("menu bar search requires macOS Accessibility".into())
+    }
+}
+
 /// Queries whether the process has macOS Accessibility permissions.
 pub fn is_accessibility_trusted(_prompt: bool) -> bool {
     #[cfg(target_os = "macos")]

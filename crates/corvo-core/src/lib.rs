@@ -178,6 +178,8 @@ pub enum Action {
     /// rules of whatever runs it, and the Windows one-liners did not: every
     /// embedded quote was mangled before PowerShell saw it.
     RunNative(NativeAction),
+    /// Presses one item in the frontmost app's menu bar, by title path.
+    RunMenu { pid: i32, path: Vec<String> },
     RunProcess {
         program: String,
         args: Vec<String>,

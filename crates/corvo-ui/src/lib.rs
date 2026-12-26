@@ -7388,6 +7388,21 @@ impl Launcher {
                 })
                 .detach();
             }
+            Ok(Action::RunMenu { pid, path }) => {
+                self.previous_app = None;
+                corvo_platform::forget_launcher_panel();
+                self.dismiss(window);
+                if let Err(error) = corvo_platform::perform_menu_item(pid, &path) {
+                    show_action_toast(
+                        ToastNotice::failure(
+                            ToastCategory::System,
+                            "Could not run menu item",
+                            error,
+                        ),
+                        cx,
+                    );
+                }
+            }
             Ok(Action::RunProcess {
                 program,
                 args,

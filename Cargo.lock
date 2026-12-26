@@ -1194,6 +1194,7 @@ dependencies = [
  "corvo-file-search",
  "corvo-kill-process",
  "corvo-media-control",
+ "corvo-menu-search",
  "corvo-notes",
  "corvo-platform",
  "corvo-pomodoro",
@@ -1373,6 +1374,17 @@ dependencies = [
  "corvo-ext",
  "corvo-platform",
  "smol",
+]
+
+[[package]]
+name = "corvo-menu-search"
+version = "0.7.3"
+dependencies = [
+ "async-trait",
+ "corvo-config",
+ "corvo-core",
+ "corvo-ext",
+ "corvo-platform",
 ]
 
 [[package]]

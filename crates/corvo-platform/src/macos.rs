@@ -1011,6 +1011,167 @@ pub fn remove_action_toast_shadow(width: f64, height: f64) {
     panel.orderFrontRegardless();
 }
 
+const MENU_MAX_ITEMS: usize = 4000;
+const MENU_MAX_DEPTH: usize = 20;
+
+/// One AXUIElementRef from a CFArray returned by Accessibility.
+///
+/// # Safety
+///
+/// `array` must hold the CFArray from an Accessibility copy, `index` must be
+/// below its count, and its entries must be AXUIElementRef values.
+unsafe fn cf_array_element(
+    array: *mut std::ffi::c_void,
+    index: usize,
+) -> *mut std::ffi::c_void {
+    // SAFETY: the caller upholds the array type and bounds.
+    unsafe {
+        std::ptr::from_ref(&*(*array.cast::<NSArray<AnyObject>>()).objectAtIndex(index))
+            .cast::<std::ffi::c_void>()
+            .cast_mut()
+    }
+}
+
+fn walk_menu(
+    element: *mut std::ffi::c_void,
+    path: &[String],
+    pid: i32,
+    app_name: &str,
+    depth: usize,
+    out: &mut Vec<super::MenuEntry>,
+) {
+    if depth >= MENU_MAX_DEPTH || out.len() >= MENU_MAX_ITEMS {
+        return;
+    }
+    // SAFETY: `element` is a live AXUIElementRef from the current traversal.
+    let Some(children) = (unsafe { ax_copy(element, "AXChildren") }) else {
+        return;
+    };
+    // SAFETY: `AXChildren` is a CFArray of AXUIElementRef values.
+    let count = unsafe { (*children.0.cast::<NSArray<AnyObject>>()).count() };
+    for index in 0..count {
+        if out.len() >= MENU_MAX_ITEMS {
+            break;
+        }
+        // SAFETY: `index` is below `count`.
+        let child = unsafe { cf_array_element(children.0, index) };
+        // SAFETY: `child` is a live AXUIElementRef.
+        let Some(title) = (unsafe { ax_string(child, "AXTitle") }) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        // SAFETY: `child` is a live AXUIElementRef.
+        if unsafe { ax_bool(child, "AXEnabled") } == Some(false) {
+            continue;
+        }
+        let role = unsafe { ax_string(child, "AXRole") }.unwrap_or_default();
+        let mut child_path = path.to_vec();
+        child_path.push(title);
+        if role == "AXMenuItem" {
+            out.push(super::MenuEntry {
+                pid,
+                app_name: app_name.to_owned(),
+                path: child_path.clone(),
+            });
+        }
+        walk_menu(child, &child_path, pid, app_name, depth + 1, out);
+    }
+}
+
+fn menu_bar_root(pid: i32) -> Option<OwnedCF> {
+    // SAFETY: `pid` identifies a live application.
+    let app = unsafe { OwnedCF::new(AXUIElementCreateApplication(pid))? };
+    // SAFETY: `app` is a live AXUIElementRef.
+    unsafe { AXUIElementSetMessagingTimeout(app.0, AX_READ_TIMEOUT_SECS) };
+    // SAFETY: `app` is a live AXUIElementRef and `ax_copy` returns a +1 ref.
+    unsafe { ax_copy(app.0, "AXMenuBar") }
+}
+
+/// Reads the frontmost app's menu bar as a bounded list of pressable items.
+pub(crate) fn menu_bar_items() -> super::MenuSnapshot {
+    use super::MenuSnapshot;
+    if !is_accessibility_trusted(false) {
+        return MenuSnapshot::AccessibilityNeeded;
+    }
+    let Some((pid, app_name)) = frontmost_app_info() else {
+        return MenuSnapshot::Unavailable("no frontmost application".into());
+    };
+    if pid == std::process::id() as i32 {
+        return MenuSnapshot::Items(Vec::new());
+    }
+    let Some(bar) = menu_bar_root(pid) else {
+        return MenuSnapshot::Unavailable("the frontmost app exposes no menu bar".into());
+    };
+    // SAFETY: `bar` is a live AXMenuBar element.
+    let Some(children) = (unsafe { ax_copy(bar.0, "AXChildren") }) else {
+        return MenuSnapshot::Items(Vec::new());
+    };
+    // SAFETY: `AXChildren` is a CFArray of AXUIElementRef values.
+    let count = unsafe { (*children.0.cast::<NSArray<AnyObject>>()).count() };
+    let mut entries = Vec::new();
+    for index in 0..count {
+        if entries.len() >= MENU_MAX_ITEMS {
+            break;
+        }
+        // SAFETY: `index` is below `count`.
+        let item = unsafe { cf_array_element(children.0, index) };
+        // SAFETY: `item` is a live AXMenuBarItem element.
+        let Some(title) = (unsafe { ax_string(item, "AXTitle") }) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        walk_menu(item, &[title], pid, &app_name, 0, &mut entries);
+    }
+    MenuSnapshot::Items(entries)
+}
+
+/// Presses one menu item by its title path in the given application.
+pub(crate) fn perform_menu_item(pid: i32, path: &[String]) -> Result<(), String> {
+    let bar = menu_bar_root(pid).ok_or_else(|| "menu bar is not available".to_owned())?;
+    let mut current: *mut std::ffi::c_void = bar.0;
+    let mut owned: Option<OwnedCF> = None;
+    for (depth, title) in path.iter().enumerate() {
+        // SAFETY: `current` is a live AXUIElementRef, owned by `bar` or `owned`.
+        let Some(children) = (unsafe { ax_copy(current, "AXChildren") }) else {
+            return Err(format!("menu '{title}' is not available"));
+        };
+        // SAFETY: `AXChildren` is a CFArray of AXUIElementRef values.
+        let count = unsafe { (*children.0.cast::<NSArray<AnyObject>>()).count() };
+        let mut found: Option<OwnedCF> = None;
+        for index in 0..count {
+            // SAFETY: `index` is below `count`.
+            let child = unsafe { cf_array_element(children.0, index) };
+            // SAFETY: `child` is a live AXUIElementRef.
+            if unsafe { ax_string(child, "AXTitle") }.as_deref() == Some(title.as_str()) {
+                let role = unsafe { ax_string(child, "AXRole") }.unwrap_or_default();
+                if depth == 0 || role == "AXMenuItem" {
+                    // SAFETY: `child` is a live CFArray element; retain it
+                    // so `OwnedCF` owns a +1 reference.
+                    found = unsafe { OwnedCF::new(CFRetain(child).cast_mut()) };
+                    break;
+                }
+            }
+        }
+        let next = found.ok_or_else(|| format!("menu item '{title}' was not found"))?;
+        current = next.0;
+        owned = Some(next);
+    }
+    let press = NSString::from_str("AXPress");
+    // SAFETY: `current` is the live target AXUIElementRef and `press` is a CFString.
+    let status = unsafe {
+        AXUIElementPerformAction(current, std::ptr::from_ref(&*press).cast())
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("could not press '{}'", path.join(" > ")))
+    }
+}
+
 /// Queries whether the process is trusted for macOS Accessibility.
 /// If `prompt` is true, displays the system permission dialog when untrusted.
 pub fn is_accessibility_trusted(prompt: bool) -> bool {

@@ -63,6 +63,7 @@ members = [
     "commands/builtin-commands",
     "commands/define-word",
     "commands/switch-windows",
+    "commands/menu-search",
 ]
 
 [workspace.dependencies]
@@ -104,6 +105,7 @@ corvo-weather = { path = "commands/weather" }
 corvo-notes = { path = "commands/notes" }
 corvo-builtin-commands = { path = "commands/builtin-commands" }
 corvo-define-word = { path = "commands/define-word" }
+corvo-menu-search = { path = "commands/menu-search" }
 corvo-media-control = { path = "commands/media-control" }
 corvo-browser-tabs = { path = "commands/browser-tabs" }
 corvo-quicklinks = { path = "commands/quicklinks" }
