@@ -1,6 +1,6 @@
 [package]
 name = "corvo"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
 description = "A lightweight native launcher"
 publish = false
@@ -62,6 +62,7 @@ members = [
     "commands/browser-tabs",
     "commands/builtin-commands",
     "commands/define-word",
+    "commands/switch-windows",
 ]
 
 [workspace.dependencies]
@@ -108,6 +109,7 @@ corvo-browser-tabs = { path = "commands/browser-tabs" }
 corvo-quicklinks = { path = "commands/quicklinks" }
 corvo-snippets = { path = "commands/snippets" }
 corvo-system-actions = { path = "commands/system-actions" }
+corvo-switch-windows = { path = "commands/switch-windows" }
 corvo-text-utilities = { path = "commands/text-utilities" }
 corvo-ui = { path = "crates/corvo-ui" }
 corvo-web-search-fallback = { path = "commands/web-search-fallback" }

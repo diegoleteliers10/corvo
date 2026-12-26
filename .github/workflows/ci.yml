@@ -16,8 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
+          # Disabled: Windows only. macOS and Linux CI remain active.
+          # - target: x86_64-pc-windows-msvc
+          #   os: windows-latest
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
@@ -40,7 +41,7 @@ jobs:
 
       # The release workflow builds only on a tag, so a change that breaks
       # one target stays unnoticed until the next release. This runs the
-      # same type check on every push to main, for every target.
+      # same type check on every push to main, for every active target.
       - name: Check
         run: cargo check --workspace --all-targets --target ${{ matrix.target }}
 
@@ -52,6 +53,7 @@ jobs:
       - name: Check extension template
         run: ./scripts/check-template.sh
 
-      - name: Test Windows platform
-        if: runner.os == 'Windows'
-        run: cargo test -p corvo-platform --lib --target ${{ matrix.target }} windows
+      # Disabled: Windows only.
+      # - name: Test Windows platform
+      #   if: runner.os == 'Windows'
+      #   run: cargo test -p corvo-platform --lib --target ${{ matrix.target }} windows

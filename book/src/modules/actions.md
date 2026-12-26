@@ -51,9 +51,13 @@ platforms:
 `Open`, `OpenUrl`, `OpenFileSearch`, `OpenAppUninstaller`,
 `Copy`, `PasteText`, `CopyImage`, `PasteImage`, `RunShell`,
 `RunProcess`, `RunNative(NativeAction)`, `ShowToast`, `CloseWindow`,
-`TileWindow`, `AdjustBrightness`, `AdjustVolume`,
+`FocusWindow`, `TileWindow`, `AdjustBrightness`, `AdjustVolume`,
 `ConfirmProcessTermination`, `TerminateProcess`,
 `SetResultFavorite`, `SetResultHidden`.
+
+`FocusWindow(WindowRef)` brings a window forward and gives it the
+focus. The UI dismisses the launcher first and does not restore the
+previous app, so the chosen window keeps the focus.
 
 ## Conventions
 

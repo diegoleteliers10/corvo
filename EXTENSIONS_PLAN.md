@@ -23,6 +23,7 @@ remaining work. Native command crates compile into the application.
 | safari | Available | Unavailable | Unavailable |
 | aside | Available | CDP port 9227 | CDP port 9227 |
 | clipboard-manager | Available | Available | Available |
+| switch-windows | Available | Available | X11 with wmctrl and xprop |
 
 Media Control reads Windows SMTC through PowerShell and Linux MPRIS
 through zbus. Browser extensions register on every OS but appear only
@@ -275,6 +276,43 @@ pinning, and a size cap per text entry also remain planned.
   evaluate.
 - The history list obeys the `calculator-history` row in Settings; hiding
   that command removes the list.
+
+## 11. switch-windows — P0.1
+
+- `switch` lists every window the user can switch to, front window
+  first. `switch <text>` narrows the list by app name and title.
+  `switch sort:oldest` runs the list back to front.
+- Each row shows the window title, its app, and a **Minimized** marker.
+  Enter brings the chosen window forward and gives it the focus. The
+  launcher does not hand the focus back to the previous app.
+- The command is quiet in root search: its entry row is the
+  **Switch Windows** row of the Navigation pane, emitted from
+  `corvo_core::FEATURE_COMMANDS`.
+- The list comes from `corvo_platform::platform_ops().list_windows()`.
+  The command keeps a 1 s snapshot, answers from the last snapshot
+  while a refresh runs, and never lists inline on the search path.
+- Without the Navigation pane the list answers with the hint that names
+  the Setting. Without Accessibility on macOS, rows whose title the OS
+  withheld collapse into one row per app and a hint asks for the
+  permission.
+- Rows score from 2000 downwards, one point per position, so the
+  launcher ranking keeps the snapshot order.
+- macOS: Core Graphics gives the on-screen windows in stacking order,
+  with their window ids. Accessibility adds titles and the minimized
+  windows. The first listing in a fresh process connects to the window
+  server and costs seconds, so the app warms the list at startup. Focus
+  activates the app, raises the window, and raises it again after the
+  activation lands.
+- Windows: `EnumWindows` walks the desktop front first. Tool windows,
+  owned windows, cloaked windows, and `Progman`/`WorkerW` are left out.
+  Focus restores a minimized window, calls `SetForegroundWindow`, and
+  retries with Alt held when Windows refuses.
+- Linux: `wmctrl -lpx` lists the windows, and `xprop` reports the
+  stacking order and the `_NET_WM_STATE_HIDDEN` state. Focus restores a
+  minimized window and activates it. Wayland reports
+  `PlatformError::Unsupported` instead of showing a partial list.
+- Measured on macOS only. Windows and Linux compile for their targets
+  and are not yet checked on running hardware.
 
 ## Shared changes
 

@@ -22,8 +22,8 @@ use gpui::{
     uniform_list, AnyElement, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, Div,
     FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent,
     ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Size, Stateful,
-    Styled, Subscription, TextOverflow, TextRun, UniformList, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Styled, Subscription, Task, TextOverflow, TextRun, UniformList, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use smol::channel::Receiver;
 
@@ -31,6 +31,8 @@ const WINDOW_WIDTH: f32 = 750.0;
 const WINDOW_HEIGHT: f32 = 475.0;
 const COMPACT_WINDOW_HEIGHT: f32 = 58.0;
 const ROW_HEIGHT: f32 = 38.0;
+/// Vertical gap below a row in the virtualized results list (`mb_0p5`).
+const RESULTS_ROW_GAP: f32 = 2.0;
 const ICON_SIZE: f32 = 26.0;
 /// Corner radius of the launcher panel, in logical pixels. `rounded_xl` in
 /// the element tree and the HWND region on Windows both read this value, so
@@ -137,7 +139,7 @@ fn rescue_alias_matches(
     if q_folded.is_empty() {
         return;
     }
-    for result in cached_initial_results() {
+    for result in cached_initial_results().iter() {
         let Some(alias) = settings
             .result_item(&result.id, &result.title)
             .and_then(|item| item.alias.as_deref())
@@ -151,7 +153,7 @@ fn rescue_alias_matches(
         if results.iter().any(|existing| existing.id == result.id) {
             continue;
         }
-        let mut result = result;
+        let mut result = result.clone();
         // A rescued row never went through its command's own scoring, so it
         // carries no quality signal. A partial alias match gets a fixed
         // score: the ranking stage already tells an exact alias from a
@@ -266,11 +268,33 @@ fn apply_result_preferences(
         })
     });
 
-    let mut sorted_results = Vec::with_capacity(results.len());
-    for idx in indices {
-        sorted_results.push(results[idx].clone());
-    }
-    *results = sorted_results;
+    // Apply the ranking as a permutation so no row is cloned.
+    let mut slots: Vec<Option<SearchResult>> = results.drain(..).map(Some).collect();
+    results.extend(
+        indices
+            .into_iter()
+            .map(|idx| slots[idx].take().expect("each index appears once")),
+    );
+}
+
+/// Runs one command's search on the background executor. The caller stores
+/// the awaiting foreground task, so dropping a stale refresh cancels it.
+async fn search_off_thread(
+    cx: &mut AsyncApp,
+    command: std::sync::Arc<dyn corvo_core::Command>,
+    query: String,
+    ctx: SearchContext,
+) -> Vec<SearchResult> {
+    cx.background_spawn(async move { command.search(&query, &ctx).await })
+        .await
+}
+
+/// Calculator cards are taller than ordinary rows and section headers.
+/// Mixed-height lists use the plain scroller instead of `uniform_list`.
+fn results_have_uniform_height(results: &[SearchResult]) -> bool {
+    !results
+        .iter()
+        .any(|result| result.id.starts_with("calculator:"))
 }
 
 fn cached_query_results(
@@ -279,12 +303,13 @@ fn cached_query_results(
     fallback_enabled: bool,
 ) -> Vec<SearchResult> {
     let mut results: Vec<_> = cached_initial_results()
-        .into_iter()
-        .filter_map(|mut result| {
+        .iter()
+        .filter_map(|result| {
             let score = corvo_core::search_match_score(
                 query,
                 &[&result.title, result.subtitle.as_deref().unwrap_or("")],
             )?;
+            let mut result = result.clone();
             result.score = score;
             Some(result)
         })
@@ -314,8 +339,9 @@ pub(crate) struct StoreGlobal(pub std::sync::Arc<dyn DataStore>);
 
 impl Global for StoreGlobal {}
 
-static INITIAL_RESULTS: std::sync::OnceLock<std::sync::RwLock<Vec<SearchResult>>> =
-    std::sync::OnceLock::new();
+static INITIAL_RESULTS: std::sync::OnceLock<
+    std::sync::RwLock<std::sync::Arc<Vec<SearchResult>>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
 fn windows_icon_ready_channel() -> &'static (smol::channel::Sender<()>, smol::channel::Receiver<()>)
@@ -358,9 +384,9 @@ pub fn preload_initial_results(registry: &CommandRegistry, store: std::sync::Arc
         for path in icon_paths.iter().take(24) {
             let _ = windows_render_icon(path);
         }
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = results;
+            *lock = std::sync::Arc::new(results);
         }
         std::thread::spawn(move || {
             for path in icon_paths.iter().skip(24) {
@@ -372,19 +398,19 @@ pub fn preload_initial_results(registry: &CommandRegistry, store: std::sync::Arc
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = results;
+            *lock = std::sync::Arc::new(results);
         }
     }
 }
 
-pub fn cached_initial_results() -> Vec<SearchResult> {
+pub fn cached_initial_results() -> std::sync::Arc<Vec<SearchResult>> {
     INITIAL_RESULTS
         .get()
         .and_then(|lock| lock.read().ok())
         .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()))
 }
 
 struct LauncherWindow(WindowHandle<Launcher>);
@@ -849,6 +875,52 @@ impl Render for ActionToast {
     }
 }
 
+/// Reveals a file in Finder, or opens its info window. Waits for the
+/// helper to exit, so callers run it on the background executor.
+fn reveal_in_finder(
+    path: &std::path::Path,
+    reveal: bool,
+) -> std::io::Result<std::process::ExitStatus> {
+    if reveal {
+        std::process::Command::new("open").arg("-R").arg(path).status()
+    } else {
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
+            .arg(path.as_os_str())
+            .status()
+    }
+}
+
+/// The toast for a Finder reveal, from the helper's exit status.
+fn finder_notice(
+    result: std::io::Result<std::process::ExitStatus>,
+    file_name: &str,
+    reveal: bool,
+) -> ToastNotice {
+    match result {
+        Ok(status) if status.success() => ToastNotice::success(
+            ToastCategory::Uninstallation,
+            if reveal {
+                "Showing in Finder"
+            } else {
+                "Showing file info"
+            },
+            file_name,
+        ),
+        Ok(status) => ToastNotice::failure(
+            ToastCategory::Uninstallation,
+            "Could not open Finder action",
+            format!("Exit code {}", status.code().unwrap_or(-1)),
+        ),
+        Err(error) => ToastNotice::failure(
+            ToastCategory::Uninstallation,
+            "Could not open Finder action",
+            error.to_string(),
+        ),
+    }
+}
+
 fn show_action_toast(notice: ToastNotice, cx: &mut App) {
     if let Some(handle) = cx.try_global::<ToastWindowGlobal>().map(|global| global.0) {
         if cx.windows().contains(&handle.into()) {
@@ -1258,7 +1330,10 @@ pub struct Launcher {
     results: Vec<SearchResult>,
     selected: usize,
     search_seq: u64,
+    /// The active page search. Replacing it cancels the stale refresh.
+    search_task: Option<Task<()>>,
     results_scroll_handle: ScrollHandle,
+    results_uniform_scroll_handle: UniformListScrollHandle,
     emoji_scroll_handle: ScrollHandle,
     clipboard_scroll_handle: UniformListScrollHandle,
     file_scroll_handle: ScrollHandle,
@@ -1310,6 +1385,10 @@ pub struct Launcher {
     #[cfg(target_os = "windows")]
     windows_region_size: Option<(f32, f32, f32)>,
     force_expanded: bool,
+    /// Set once the panel has been active. A window that never became active
+    /// must not dismiss itself, or a slow activation leaves the app with no
+    /// panel at all.
+    activated_once: bool,
     _activation_sub: Subscription,
 }
 
@@ -1770,7 +1849,9 @@ impl Launcher {
         window.focus(&focus_handle, cx);
         let image_cache = gpui::RetainAllImageCache::new(cx);
         let _activation_sub = cx.observe_window_activation(window, |launcher, window, _cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                launcher.activated_once = true;
+            } else if launcher.activated_once {
                 launcher.dismiss(window);
             }
         });
@@ -1790,10 +1871,12 @@ impl Launcher {
             extension_button_focus: 0,
             extension_form: ExtensionFormState::default(),
             cursor_visible: true,
-            results: cached_initial_results(),
+            results: cached_initial_results().as_ref().clone(),
             selected: 0,
             search_seq: 0,
+            search_task: None,
             results_scroll_handle: ScrollHandle::new(),
+            results_uniform_scroll_handle: UniformListScrollHandle::new(),
             emoji_scroll_handle: ScrollHandle::new(),
             clipboard_scroll_handle: UniformListScrollHandle::new(),
             file_scroll_handle: ScrollHandle::new(),
@@ -1836,6 +1919,7 @@ impl Launcher {
             #[cfg(target_os = "windows")]
             windows_region_size: None,
             force_expanded: false,
+            activated_once: false,
             _activation_sub,
         };
         launcher.rebuild_root_flat_items();
@@ -1933,7 +2017,9 @@ impl Launcher {
 
     fn start_cursor_blink(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
-            smol::Timer::after(std::time::Duration::from_millis(530)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(530))
+                .await;
             let res = this.update(cx, |launcher, cx| {
                 launcher.cursor_visible = !launcher.cursor_visible;
                 cx.notify();
@@ -2103,7 +2189,7 @@ impl Launcher {
 
     fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
         self.selected = 0;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         match self.page {
             LauncherPage::Root => self.refresh(cx),
             LauncherPage::Emoji => self.refresh_emoji(cx),
@@ -2847,7 +2933,7 @@ impl Launcher {
                 self.force_expanded = true;
                 self.sync_palette_size(window, cx);
                 self.selected = 0;
-                self.results_scroll_handle.scroll_to_item(0);
+                self.scroll_results_to(0);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -3178,13 +3264,13 @@ impl Launcher {
         self.force_expanded = false;
         self.cursor_idx = 0;
         self.cursor_visible = true;
-        self.results = cached_initial_results();
+        self.results = cached_initial_results().as_ref().clone();
         self.rebuild_root_flat_items();
         self.selected = 0;
         self.actions_open = false;
         self.burger_menu_open = false;
         self.filter_dropdown_open = false;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         self.refresh(cx);
         self.sync_palette_size(window, cx);
         cx.notify();
@@ -3218,7 +3304,7 @@ impl Launcher {
         self.actions_open = false;
         self.burger_menu_open = false;
         self.filter_dropdown_open = false;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         self.refresh_calculator_history(cx);
         self.sync_palette_size(window, cx);
         cx.notify();
@@ -3246,13 +3332,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 100,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("calculator-page:{query}");
-            let results = command.search(&raw_query, &ctx).await;
+            let results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 100,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::CalculatorHistory {
                     launcher.results = results;
@@ -3260,12 +3351,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn open_files_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3664,7 +3754,7 @@ impl Launcher {
             self.port_input_active = false;
         }
         let flat_idx = self.root_to_flat.get(self.selected).copied().unwrap_or(0);
-        self.results_scroll_handle.scroll_to_item(flat_idx);
+        self.scroll_results_to(flat_idx);
         cx.notify();
     }
 
@@ -3887,6 +3977,21 @@ impl Launcher {
 
     fn selected_result(&self) -> Option<&SearchResult> {
         self.results.get(self.selected)
+    }
+
+    /// Whether a result earns a frecency visit. A command whose ids name
+    /// short lived things, such as open windows, turns it off so the
+    /// store stays bounded. Unknown ids keep the visit.
+    fn records_frecency(&self, result_id: &str) -> bool {
+        self.registry
+            .commands()
+            .iter()
+            .find(|command| {
+                result_id
+                    .strip_prefix(command.id())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .is_none_or(|command| command.records_frecency())
     }
 
     /// Runs one declared quick command's execute id without opening
@@ -4300,11 +4405,11 @@ impl Launcher {
         let fallback_enabled = self.store.command_enabled("web-search-fallback");
         let max_results = if query.is_empty() { 2000 } else { 100 };
         if query.is_empty() {
-            self.results = cached_initial_results();
+            self.results = cached_initial_results().as_ref().clone();
             apply_result_preferences(&mut self.results, &settings, "");
             self.rebuild_root_flat_items();
             self.selected = 0;
-            self.results_scroll_handle.scroll_to_item(0);
+            self.scroll_results_to(0);
             cx.notify();
         } else {
             self.results = if scoped_command_id.is_some() {
@@ -4315,7 +4420,7 @@ impl Launcher {
             apply_result_preferences(&mut self.results, &settings, &query);
             self.rebuild_root_flat_items();
             self.selected = 0;
-            self.results_scroll_handle.scroll_to_item(0);
+            self.scroll_results_to(0);
             cx.notify();
         }
         // Only the latest refresh may write results; a stale task from
@@ -4323,7 +4428,7 @@ impl Launcher {
         self.search_seq += 1;
         let seq = self.search_seq;
         let search_settings = settings.clone();
-        cx.spawn(async move |this, cx| {
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let ctx = SearchContext {
                 max_results,
                 store: Some(launcher_store),
@@ -4333,7 +4438,10 @@ impl Launcher {
                 .filter(|command| {
                     command.id() != "web-search-fallback"
                         && scoped_command_id.map_or_else(
-                            || command.prefix().is_none() || !query.trim().is_empty(),
+                            || {
+                                command.prefix().is_none()
+                                    || (command.offers_root_rows() && !query.trim().is_empty())
+                            },
                             |id| command.id() == id,
                         )
                         && ctx
@@ -4343,6 +4451,7 @@ impl Launcher {
                 })
                 .collect();
             let search_count = searchable.len();
+            let mut searches: Vec<Task<()>> = Vec::with_capacity(search_count);
             let (sender, receiver) = smol::channel::unbounded();
             for command in searchable {
                 let sender = sender.clone();
@@ -4359,7 +4468,7 @@ impl Launcher {
                     query.clone()
                 };
                 let ctx = ctx.clone();
-                smol::spawn(async move {
+                searches.push(cx.background_spawn(async move {
                     let mut results = command.search(&search_query, &ctx).await;
                     if search_command_menu {
                         let has_exact_word_match = results.iter().any(|result| {
@@ -4383,15 +4492,16 @@ impl Launcher {
                         });
                     }
                     let _ = sender.send(results).await;
-                })
-                .detach();
+                }));
             }
             drop(sender);
 
             let mut results = Vec::new();
             let mut received = 0;
             // Aggregation window: wait up to 20ms for all in-memory commands to complete
-            let mut timer = smol::Timer::after(std::time::Duration::from_millis(20));
+            let mut timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(20));
             let mut timed_out = false;
 
             while received < search_count && !timed_out {
@@ -4420,40 +4530,43 @@ impl Launcher {
                 }
             }
 
-            let mut fast_results = results.clone();
-            if query.is_empty() {
-                fast_results.retain(|result| {
-                    let command_id = result.id.split(':').next().unwrap_or_default();
-                    ctx.store
-                        .as_ref()
-                        .is_some_and(|store| store.show_command_in_launcher(command_id))
-                });
-            }
-            // An exact alias match must surface even when the alias
-            // text cannot fuzzy-match its own row: pull those rows in
-            // from the cached empty-query list before ranking.
-            if !query.is_empty() && scoped_command_id.is_none() {
-                rescue_alias_matches(&mut fast_results, &search_settings, &query);
-            }
-            apply_result_preferences(&mut fast_results, &search_settings, &query);
-            if !query.is_empty() {
-                let has_confident_match = fast_results
-                    .first()
-                    .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
-                let limit = if has_confident_match {
-                    max_results.saturating_sub(2)
-                } else {
-                    MAX_WEAK_SEARCH_RESULTS
-                };
-                fast_results.truncate(limit);
-                if scoped_command_id.is_none() && fallback_enabled {
-                    fast_results.extend(corvo_web_search_fallback::search_results(&query));
+            // The ranking and publish steps are shared by the 20ms window
+            // and the final slow-command update.
+            let finish = |rows: &mut Vec<SearchResult>| {
+                if query.is_empty() {
+                    rows.retain(|result| {
+                        let command_id = result.id.split(':').next().unwrap_or_default();
+                        ctx.store
+                            .as_ref()
+                            .is_some_and(|store| store.show_command_in_launcher(command_id))
+                    });
                 }
-                apply_result_preferences(&mut fast_results, &search_settings, &query);
-            } else {
-                fast_results.truncate(max_results);
-            }
-            if !query.is_empty() || received == search_count {
+                // An exact alias match must surface even when the alias
+                // text cannot fuzzy-match its own row: pull those rows in
+                // from the cached empty-query list before ranking.
+                if !query.is_empty() && scoped_command_id.is_none() {
+                    rescue_alias_matches(rows, &search_settings, &query);
+                }
+                apply_result_preferences(rows, &search_settings, &query);
+                if !query.is_empty() {
+                    let has_confident_match = rows
+                        .first()
+                        .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
+                    let limit = if has_confident_match {
+                        max_results.saturating_sub(2)
+                    } else {
+                        MAX_WEAK_SEARCH_RESULTS
+                    };
+                    rows.truncate(limit);
+                    if scoped_command_id.is_none() && fallback_enabled {
+                        rows.extend(corvo_web_search_fallback::search_results(&query));
+                    }
+                    apply_result_preferences(rows, &search_settings, &query);
+                } else {
+                    rows.truncate(max_results);
+                }
+            };
+            let mut publish = |rows: Vec<SearchResult>| {
                 let _ = this.update(cx, |launcher, cx| {
                     if launcher.search_seq != seq {
                         return;
@@ -4461,7 +4574,7 @@ impl Launcher {
                     if query.is_empty() {
                         if let Some(cell) = INITIAL_RESULTS.get() {
                             if let Ok(mut lock) = cell.write() {
-                                *lock = fast_results.clone();
+                                *lock = std::sync::Arc::new(rows.clone());
                             }
                         }
                     }
@@ -4471,7 +4584,7 @@ impl Launcher {
                     } else {
                         None
                     };
-                    launcher.results = fast_results;
+                    launcher.results = rows;
                     launcher.rebuild_root_flat_items();
                     if let Some(ref id) = prev_id {
                         launcher.selected = launcher
@@ -4481,87 +4594,37 @@ impl Launcher {
                             .unwrap_or(0);
                     } else {
                         launcher.selected = 0;
-                        launcher.results_scroll_handle.scroll_to_item(0);
+                        launcher.scroll_results_to(0);
                     }
                     launcher.actions_open = false;
                     launcher.actions = Vec::new();
                     launcher.actions_filter = String::new();
                     cx.notify();
                 });
+            };
+
+            let all_received = received == search_count;
+            if !query.is_empty() || all_received {
+                finish(&mut results);
+                if all_received {
+                    publish(results);
+                    return;
+                }
+                publish(results.clone());
             }
 
             // If a slow command (like disk search) took longer than 20ms, await it and perform a final update
-            if received < search_count {
-                while received < search_count {
-                    if let Ok(batch) = receiver.recv().await {
-                        results.extend(batch);
-                        received += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if query.is_empty() {
-                    results.retain(|result| {
-                        let command_id = result.id.split(':').next().unwrap_or_default();
-                        ctx.store
-                            .as_ref()
-                            .is_some_and(|store| store.show_command_in_launcher(command_id))
-                    });
-                }
-                apply_result_preferences(&mut results, &search_settings, &query);
-                if !query.is_empty() {
-                    let has_confident_match = results
-                        .first()
-                        .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
-                    let limit = if has_confident_match {
-                        max_results.saturating_sub(2)
-                    } else {
-                        MAX_WEAK_SEARCH_RESULTS
-                    };
-                    results.truncate(limit);
-                    if scoped_command_id.is_none() && fallback_enabled {
-                        results.extend(corvo_web_search_fallback::search_results(&query));
-                    }
-                    apply_result_preferences(&mut results, &search_settings, &query);
+            while received < search_count {
+                if let Ok(batch) = receiver.recv().await {
+                    results.extend(batch);
+                    received += 1;
                 } else {
-                    results.truncate(max_results);
+                    break;
                 }
-                let _ = this.update(cx, |launcher, cx| {
-                    if launcher.search_seq == seq {
-                        if query.is_empty() {
-                            if let Some(cell) = INITIAL_RESULTS.get() {
-                                if let Ok(mut lock) = cell.write() {
-                                    *lock = results.clone();
-                                }
-                            }
-                        }
-                        let prev_selected = launcher.selected;
-                        let prev_id = if prev_selected > 0 {
-                            launcher.selected_result().map(|r| r.id.clone())
-                        } else {
-                            None
-                        };
-                        launcher.results = results;
-                        launcher.rebuild_root_flat_items();
-                        if let Some(ref id) = prev_id {
-                            launcher.selected = launcher
-                                .results
-                                .iter()
-                                .position(|r| &r.id == id)
-                                .unwrap_or(0);
-                        } else {
-                            launcher.selected = 0;
-                            launcher.results_scroll_handle.scroll_to_item(0);
-                        }
-                        launcher.actions_open = false;
-                        launcher.actions = Vec::new();
-                        launcher.actions_filter = String::new();
-                        cx.notify();
-                    }
-                });
             }
-        })
-        .detach();
+            finish(&mut results);
+            publish(results);
+        }));
     }
 
     fn refresh_emoji(&mut self, cx: &mut Context<Self>) {
@@ -4585,13 +4648,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 1071,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("emoji-page:{query}");
-            let mut results = command.search(&raw_query, &ctx).await;
+            let mut results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 1071,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             if let Some(cat) = selected_category {
                 results.retain(|r| r.subtitle.as_deref() == Some(cat));
             }
@@ -4603,8 +4671,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -4634,13 +4701,18 @@ impl Launcher {
 
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 100,
-                store: Some(launcher_store),
-            };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             let raw_query = format!("clipboard-page:filter={filter_name}:{query}");
-            let results = command.search(&raw_query, &ctx).await;
+            let results = search_off_thread(
+                cx,
+                command,
+                raw_query,
+                SearchContext {
+                    max_results: 100,
+                    store: Some(launcher_store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Clipboard {
                     launcher.results = results;
@@ -4659,8 +4731,7 @@ impl Launcher {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// The downscaled preview of a clipboard image, decoded in the
@@ -4749,8 +4820,10 @@ impl Launcher {
                 return;
             }
             let index = self.file_index.clone();
-            cx.spawn(async move |this, cx| {
-                smol::Timer::after(std::time::Duration::from_millis(40)).await;
+            self.search_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
                 let Ok(is_current) = this.read_with(cx, |launcher, _| {
                     launcher.page == LauncherPage::Files && launcher.search_seq == seq
                 }) else {
@@ -4766,8 +4839,7 @@ impl Launcher {
                         launcher.set_file_results(results, cx);
                     }
                 });
-            })
-            .detach();
+            }));
             return;
         }
 
@@ -4901,12 +4973,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&query, &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                query,
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq
                     && launcher.page == LauncherPage::Brew
@@ -4926,12 +5003,11 @@ impl Launcher {
                     } else {
                         0
                     };
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_text(&mut self, cx: &mut Context<Self>) {
@@ -4951,12 +5027,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&format!("text-page:{input}"), &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("text-page:{input}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Text {
                     launcher.results = results;
@@ -4964,12 +5045,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_notes(&mut self, cx: &mut Context<Self>) {
@@ -4986,12 +5066,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command.search(&format!("notes-page:{filter}"), &ctx).await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("notes-page:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Notes {
                     launcher.results = results;
@@ -4999,12 +5084,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Warms one browser's tab cache off the search path, then runs
@@ -5045,14 +5129,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("{}-page:{filter}", browser.spec().id), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("{}-page:{filter}", browser.spec().id),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq
                     && launcher.page == LauncherPage::Browser(browser)
@@ -5062,12 +5149,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Opens a declarative extension page: the command id names the
@@ -5120,9 +5206,11 @@ impl Launcher {
         let query = self.query.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
+        self.search_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
-                smol::Timer::after(std::time::Duration::from_millis(400)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
                 let still_current = this
                     .update(cx, |launcher, _| launcher.search_seq == seq)
                     .unwrap_or(false);
@@ -5151,8 +5239,7 @@ impl Launcher {
                     None => launcher.open_root_page_from_extension(cx),
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Stores the view, resets per-view token state, and repaints.
@@ -6174,14 +6261,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("kill-process-page:ports:{filter}"), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("kill-process-page:ports:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Ports {
                     launcher.results = results;
@@ -6189,12 +6279,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn refresh_processes(&mut self, cx: &mut Context<Self>) {
@@ -6214,14 +6303,17 @@ impl Launcher {
         let store = self.store.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
-        cx.spawn(async move |this, cx| {
-            let ctx = SearchContext {
-                max_results: 200,
-                store: Some(store),
-            };
-            let results = command
-                .search(&format!("kill-process-page:processes:{filter}"), &ctx)
-                .await;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let results = search_off_thread(
+                cx,
+                command,
+                format!("kill-process-page:processes:{filter}"),
+                SearchContext {
+                    max_results: 200,
+                    store: Some(store),
+                },
+            )
+            .await;
             let _ = this.update(cx, |launcher, cx| {
                 if launcher.search_seq == seq && launcher.page == LauncherPage::Processes {
                     launcher.results = results;
@@ -6229,12 +6321,11 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Opens the actions menu for the selected result, or closes it.
@@ -6613,43 +6704,21 @@ impl Launcher {
                         _ => None,
                     };
                     if let Some(path) = path {
-                        let show_in_finder = entry_id == "uninstaller:show-in-finder";
-                        let result = if show_in_finder {
-                            std::process::Command::new("open")
-                                .arg("-R")
-                                .arg(&path)
-                                .status()
-                        } else {
-                            std::process::Command::new("osascript")
-                                .arg("-e")
-                                .arg("on run argv\n tell application \"Finder\" to open information window of (POSIX file (item 1 of argv))\nend run")
-                                .arg(path.as_os_str())
-                                .status()
-                        };
-                        let notice = match result {
-                            Ok(status) if status.success() => ToastNotice::success(
-                                ToastCategory::Uninstallation,
-                                if show_in_finder {
-                                    "Showing in Finder"
-                                } else {
-                                    "Showing file info"
-                                },
-                                path.file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or("Selected file"),
-                            ),
-                            Ok(status) => ToastNotice::failure(
-                                ToastCategory::Uninstallation,
-                                "Could not open Finder action",
-                                format!("Exit code {}", status.code().unwrap_or(-1)),
-                            ),
-                            Err(error) => ToastNotice::failure(
-                                ToastCategory::Uninstallation,
-                                "Could not open Finder action",
-                                error.to_string(),
-                            ),
-                        };
-                        show_action_toast(notice, cx);
+                        let reveal = entry_id == "uninstaller:show-in-finder";
+                        let file_name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("Selected file")
+                            .to_string();
+                        // The helper waits for Finder, so it leaves the UI thread.
+                        cx.spawn(async move |_, cx| {
+                            let status = cx
+                                .background_spawn(async move { reveal_in_finder(&path, reveal) })
+                                .await;
+                            let notice = finder_notice(status, &file_name, reveal);
+                            cx.update(|cx| show_action_toast(notice, cx));
+                        })
+                        .detach();
                     }
                     cx.notify();
                 }
@@ -6678,7 +6747,9 @@ impl Launcher {
                 Some(self.query.as_str())
             };
             if let Ok(mut store) = corvo_config::ranking::FrecencyStore::global().lock() {
-                store.record_visit(&result.id, query_str);
+                if self.records_frecency(&result.id) {
+                    store.record_visit(&result.id, query_str);
+                }
             }
         }
         self.perform(action, window, cx);
@@ -6718,7 +6789,7 @@ impl Launcher {
         }
         let selected_opt = self.selected_result().cloned().or_else(|| {
             if self.is_compact_collapsed() {
-                let mut initial = cached_initial_results();
+                let mut initial = cached_initial_results().as_ref().clone();
                 let settings = corvo_config::Settings::load();
                 apply_result_preferences(&mut initial, &settings, "");
                 initial.into_iter().next()
@@ -6735,7 +6806,9 @@ impl Launcher {
             Some(self.query.as_str())
         };
         if let Ok(mut store) = corvo_config::ranking::FrecencyStore::global().lock() {
-            store.record_visit(&result.id, query_str);
+            if self.records_frecency(&result.id) {
+                store.record_visit(&result.id, query_str);
+            }
         }
         if result.id == "emoji-picker:open" {
             self.open_emoji_page(window, cx);
@@ -6835,6 +6908,14 @@ impl Launcher {
             .strip_prefix("builtin-commands:")
             .map(str::to_owned)
         {
+            // Pages that live in the launcher open in place. Dismissing the
+            // panel first destroys the window and recreates it while the app
+            // is handing focus back, and the new panel can lose the race and
+            // disappear before it is ever active.
+            if builtin_page_command(&cmd_id) == Some(LauncherPage::CalculatorHistory) {
+                self.open_calculator_history_page(window, cx);
+                return;
+            }
             self.dismiss(window);
             execute_command_intent(&cmd_id, cx);
             return;
@@ -7035,6 +7116,32 @@ impl Launcher {
             }
             Ok(Action::OpenAppUninstaller { name, path }) => {
                 self.open_uninstaller_page(name, path, window, cx);
+            }
+            Ok(Action::FocusWindow(target)) => {
+                let handle = corvo_platform::WindowHandle::from_ref(target);
+                // The chosen window takes the focus. dismiss() would hand
+                // it back to the app that was frontmost before.
+                self.previous_app = None;
+                self.dismiss(window);
+                cx.spawn(async move |_this, cx| {
+                    // The panel leaves the screen before the chosen window
+                    // takes the focus, so the two do not fight for it.
+                    smol::Timer::after(std::time::Duration::from_millis(50)).await;
+                    let result = smol::unblock(move || ops.focus_window(&handle)).await;
+                    cx.update(|cx| {
+                        if let Err(error) = result {
+                            show_action_toast(
+                                ToastNotice::failure(
+                                    ToastCategory::Window,
+                                    "Could not switch window",
+                                    error.to_string(),
+                                ),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
             }
             Ok(Action::OpenFileSearch) => self.open_files_page(window, cx),
             Ok(Action::OpenCalculatorHistory) => {
@@ -7324,16 +7431,22 @@ impl Launcher {
                     .selected_result()
                     .map(|result| result.id.clone())
                     .unwrap_or_default();
-                let notice = match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let result = corvo_platform::copy_image_to_pasteboard(&bytes)
-                            .map_err(|error| error.to_string());
-                        copy_notice(&result_id, result, "image")
-                    }
-                    Err(error) => copy_notice(&result_id, Err(error.to_string()), "image"),
-                };
-                self.dismiss(window);
-                show_action_toast(notice, cx);
+                // The pasteboard is set before the panel closes, so a paste
+                // into the previous app finds the image. Only the file read
+                // leaves the UI thread.
+                cx.spawn_in(window, async move |this, cx| {
+                    let bytes = cx.background_spawn(async move { std::fs::read(&path) }).await;
+                    let _ = this.update_in(cx, |launcher, window, cx| {
+                        let result = bytes.map_err(|error| error.to_string()).and_then(|bytes| {
+                            corvo_platform::copy_image_to_pasteboard(&bytes)
+                                .map_err(|error| error.to_string())
+                        });
+                        let notice = copy_notice(&result_id, result, "image");
+                        launcher.dismiss(window);
+                        show_action_toast(notice, cx);
+                    });
+                })
+                .detach();
             }
             Ok(Action::PasteImage(path)) => {
                 let result_id = self
@@ -7352,7 +7465,8 @@ impl Launcher {
                 corvo_platform::forget_launcher_panel();
                 window.remove_window();
                 cx.spawn(async move |_this, cx| {
-                    let result = if let Ok(bytes) = std::fs::read(&path) {
+                    let bytes = cx.background_spawn(async move { std::fs::read(&path) }).await;
+                    let result = if let Ok(bytes) = bytes {
                         if let Some(pid) = previous_pid {
                             corvo_platform::auto_paste_image(pid, &bytes)
                                 .await
@@ -7384,7 +7498,7 @@ impl Launcher {
                     markdown,
                     metadata,
                 });
-                self.results_scroll_handle.scroll_to_item(0);
+                self.scroll_results_to(0);
                 cx.notify();
             }
             Ok(Action::ShowToast(msg)) => {
@@ -7682,7 +7796,7 @@ impl Launcher {
         self.selected = 0;
         self.results = cached_initial_results();
         self.rebuild_root_flat_items();
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         window.focus(&self.focus_handle, cx);
         // The resident HWND keeps the height the last session left behind.
         // Collapse to the compact height before showing, so the panel never
@@ -7860,41 +7974,54 @@ impl Launcher {
             })
     }
 
-    fn results_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        if self.results.is_empty() {
-            div().id("no-results").flex_1()
-        } else {
-            let mut row_views: Vec<Stateful<Div>> = Vec::new();
+    /// The root list is either a uniform list or a plain scroller. Address
+    /// both handles so keyboard navigation works in either mode.
+    fn scroll_results_to(&self, flat_idx: usize) {
+        self.results_scroll_handle.scroll_to_item(flat_idx);
+        self.results_uniform_scroll_handle
+            .scroll_to_item(flat_idx, ScrollStrategy::Nearest);
+    }
+
+    /// A section header sized either for the virtualized list (`height`
+    /// includes the row gap) or for the plain scroller.
+    fn section_header(title: &SharedString, height: f32, bottom_padding: f32) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("section-header-{title}")))
+            .w_full()
+            .h(px(height))
+            .px(px(6.0))
+            .flex()
+            .items_end()
+            .pb(px(bottom_padding))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(COLOR_TEXT_DIM))
+                    .child(title.clone()),
+            )
+    }
+
+    fn results_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !results_have_uniform_height(&self.results) {
+            let mut row_views = Vec::new();
             for item in &self.root_flat_items {
                 match item {
                     RootFlatItem::Header(title) => {
                         row_views.push(
-                            div()
-                                .id(SharedString::from(format!("section-header-{title}")))
-                                .w_full()
-                                .h(px(self.row_height))
-                                .px(px(6.0))
-                                .flex()
-                                .items_end()
-                                .pb_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(COLOR_TEXT_DIM))
-                                        .child(title.clone()),
-                                ),
+                            Self::section_header(title, self.row_height, 4.0).into_any_element(),
                         );
                     }
                     RootFlatItem::Row(result_idx) => {
                         if let Some(result) = self.results.get(*result_idx) {
-                            row_views.push(self.result_row(*result_idx, result, cx));
+                            row_views.push(
+                                self.result_row(*result_idx, result, cx).into_any_element(),
+                            );
                         }
                     }
                 }
             }
-
-            div()
+            return div()
                 .id("results")
                 .flex_1()
                 .w_full()
@@ -7905,9 +8032,45 @@ impl Launcher {
                 .overflow_y_scroll()
                 .track_scroll(&self.results_scroll_handle)
                 .children(row_views)
+                .into_any_element();
         }
-    }
 
+        uniform_list(
+            "results",
+            self.root_flat_items.len(),
+            cx.processor(
+                |launcher: &mut Self, range: std::ops::Range<usize>, _window, cx| {
+                    let pitch = launcher.row_height + RESULTS_ROW_GAP;
+                    range
+                        .map(|flat_idx| match &launcher.root_flat_items[flat_idx] {
+                            RootFlatItem::Header(title) => Self::section_header(
+                                title,
+                                pitch,
+                                4.0 + RESULTS_ROW_GAP,
+                            )
+                            .into_any_element(),
+                            RootFlatItem::Row(result_idx) => div()
+                                .w_full()
+                                .h(px(pitch))
+                                .flex_none()
+                                .child(launcher.result_row(
+                                    *result_idx,
+                                    &launcher.results[*result_idx],
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
+        )
+        .flex_1()
+        .w_full()
+        .px(px(6.0))
+        .pb(px(56.0))
+        .track_scroll(&self.results_uniform_scroll_handle)
+        .into_any_element()
+    }
     fn brew_subheader(&self) -> Div {
         div()
             .flex_none()
@@ -7952,7 +8115,7 @@ impl Launcher {
             .child("CALCULATOR HISTORY")
     }
 
-    fn calculator_history_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn calculator_history_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.results.is_empty() {
             let message = if self.query.trim().is_empty() {
                 "No calculations yet. Run a calculation and commit its result to store it."
@@ -7967,7 +8130,8 @@ impl Launcher {
                 .pt(px(24.0))
                 .text_size(px(13.0))
                 .text_color(rgb(COLOR_TEXT_DIM))
-                .child(message);
+                .child(message)
+                .into_any_element();
         }
         self.results_list(cx)
     }
@@ -11520,14 +11684,16 @@ pub fn run(
                         let _ = corvo_platform::open_url(&url);
                     }
                     corvo_platform::HotkeyIntent::RunSystemAction(action_id) => {
-                        cx.update(|cx| {
-                            execute_system_action_intent(&action_id, cx);
-                        });
+                        cx.spawn(async move |cx| {
+                            execute_system_action_intent(&action_id, cx).await;
+                        })
+                        .detach();
                     }
                     corvo_platform::HotkeyIntent::OpenSystemSetting(setting_id) => {
-                        cx.update(|cx| {
-                            execute_system_setting_intent(&setting_id, cx);
-                        });
+                        cx.spawn(async move |cx| {
+                            execute_system_setting_intent(&setting_id, cx).await;
+                        })
+                        .detach();
                     }
                     corvo_platform::HotkeyIntent::ClipboardHistory => {
                         cx.update(|cx| {
@@ -11580,12 +11746,13 @@ pub fn run(
     });
 }
 
-fn execute_system_action_intent(action_id: &str, cx: &mut App) {
-    let registry = cx.global::<RegistryGlobal>().0.clone();
+async fn execute_system_action_intent(action_id: &str, cx: &mut AsyncApp) {
+    let registry = cx.update(|cx| cx.global::<RegistryGlobal>().0.clone());
     if let Some(cmd) = registry
         .commands()
         .iter()
         .find(|c| c.id() == "system-actions")
+        .cloned()
     {
         let mut target_id = action_id.to_string();
         for action in corvo_system_actions::get_system_actions() {
@@ -11596,7 +11763,12 @@ fn execute_system_action_intent(action_id: &str, cx: &mut App) {
         }
         let result_id = format!("system-actions:action:{target_id}");
         let ctx = ExecutionContext::default();
-        if let Ok(action) = smol::block_on(cmd.execute(&result_id, &ctx)) {
+        // The command decides on the background executor. An execute that
+        // starts to await must never stall the UI thread.
+        let action = cx
+            .background_spawn(async move { cmd.execute(&result_id, &ctx).await })
+            .await;
+        if let Ok(action) = action {
             match action {
                 Action::RunShell(shell_cmd) => match target_id.as_str() {
                     "volume-up" | "volume-down" => {
@@ -11719,12 +11891,13 @@ fn execute_system_action_intent(action_id: &str, cx: &mut App) {
     }
 }
 
-fn execute_system_setting_intent(setting_id: &str, cx: &mut App) {
-    let registry = cx.global::<RegistryGlobal>().0.clone();
+async fn execute_system_setting_intent(setting_id: &str, cx: &mut AsyncApp) {
+    let registry = cx.update(|cx| cx.global::<RegistryGlobal>().0.clone());
     if let Some(cmd) = registry
         .commands()
         .iter()
         .find(|c| c.id() == "system-actions")
+        .cloned()
     {
         let mut target_id = setting_id.to_string();
         for setting in corvo_system_actions::get_system_settings() {
@@ -11735,7 +11908,10 @@ fn execute_system_setting_intent(setting_id: &str, cx: &mut App) {
         }
         let result_id = format!("system-actions:setting:{target_id}");
         let ctx = ExecutionContext::default();
-        if let Ok(action) = smol::block_on(cmd.execute(&result_id, &ctx)) {
+        let action = cx
+            .background_spawn(async move { cmd.execute(&result_id, &ctx).await })
+            .await;
+        if let Ok(action) = action {
             match action {
                 Action::RunShell(shell_cmd) => {
                     // Off the main thread: run_shell waits for the child
@@ -11787,6 +11963,16 @@ fn declared_no_view_result_id(cmd_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Built-in commands that only switch the launcher to one of its own pages.
+/// They run on the live panel: the generic path dismisses the window first,
+/// and recreating it while macOS hands focus back can leave no panel at all.
+fn builtin_page_command(cmd_id: &str) -> Option<LauncherPage> {
+    match cmd_id {
+        "calculator-history" | "Calculator History" => Some(LauncherPage::CalculatorHistory),
+        _ => None,
+    }
 }
 
 fn execute_command_intent(cmd_id: &str, cx: &mut App) {
@@ -12259,6 +12445,8 @@ fn open_launcher_for(page: LauncherPage, query: String, cx: &mut App) {    corvo
         window.activate_window();
     });
     cx.activate(true);
+    #[cfg(target_os = "linux")]
+    let _ = window.update(cx, |_, window, _| force_x11_focus(window));
     corvo_platform::update_screens_cache();
     corvo_platform::make_panel_instant(window_width as f64, initial_height as f64);
     let clipboard_source = previous_name.clone();
@@ -12266,10 +12454,10 @@ fn open_launcher_for(page: LauncherPage, query: String, cx: &mut App) {    corvo
         launcher.previous_app = previous_pid;
         launcher.previous_app_name = previous_name;
         if launcher.page == LauncherPage::Root && launcher.results.is_empty() {
-            launcher.results = cached_initial_results();
+            launcher.results = cached_initial_results().as_ref().clone();
         }
         launcher.rebuild_root_flat_items();
-        launcher.results_scroll_handle.scroll_to_item(0);
+        launcher.scroll_results_to(0);
         if launcher.page == LauncherPage::Clipboard {
             launcher.rebuild_clipboard_flat_items();
             launcher.refresh_clipboard(cx);
@@ -12382,6 +12570,94 @@ fn window_kind() -> WindowKind {
     WindowKind::PopUp
 }
 
+/// GPUI maps PopUp as _NET_WM_WINDOW_TYPE_NOTIFICATION, which most WMs
+/// never focus. Fix the hints and take X input focus ourselves.
+#[cfg(target_os = "linux")]
+fn force_x11_focus(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{
+        connection::Connection,
+        properties::WmHints,
+        protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, MapState, PropMode},
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+        CURRENT_TIME,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let xid: u32 = match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        RawWindowHandle::Xlib(h) => h.window as u32,
+        _ => return, // Wayland: nothing to do
+    };
+
+    std::thread::spawn(move || {
+        let Ok((conn, _)) = RustConnection::connect(None) else {
+            return;
+        };
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        };
+
+        // Wait until the window is mapped.
+        let mut viewable = false;
+        for _ in 0..100 {
+            viewable = conn
+                .get_window_attributes(xid)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+            if viewable {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !viewable {
+            return;
+        }
+
+        // (a) Tell the WM the window accepts keyboard input.
+        let mut hints = WmHints::new();
+        hints.input = Some(true);
+        let _ = hints.set(&conn, xid);
+
+        // (b) Make it focusable but still floating/untiled.
+        if let (Some(wm_type), Some(utility)) = (
+            atom("_NET_WM_WINDOW_TYPE"),
+            atom("_NET_WM_WINDOW_TYPE_UTILITY"),
+        ) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                wm_type,
+                AtomEnum::ATOM,
+                &[utility],
+            );
+        }
+        let _ = conn.flush();
+
+        // (c) Take input focus, retrying in case the WM steals it back.
+        for _ in 0..20 {
+            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, xid, CURRENT_TIME);
+            let _ = conn.flush();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let focused = conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.focus == xid);
+            if focused {
+                return;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12399,11 +12675,33 @@ mod tests {
         let _guard = initial_results_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = rows;
+            *lock = std::sync::Arc::new(rows);
         }
         test();
+    }
+
+    #[test]
+    fn mixed_height_lists_fall_back_to_the_scroller() {
+        let row = |id: &str| SearchResult {
+            id: id.into(),
+            title: "Row".into(),
+            subtitle: None,
+            icon: Icon::App,
+            score: 100,
+            accessory: None,
+            accessories: Vec::new(),
+            section: None,
+        };
+        assert!(results_have_uniform_height(&[
+            row("app-launcher:safari"),
+            row("snippets:hello"),
+        ]));
+        assert!(!results_have_uniform_height(&[
+            row("app-launcher:safari"),
+            row("calculator:ok:2+2"),
+        ]));
     }
 
     /// The five feature-pane rows are emitted too, so their aliases work
@@ -12811,6 +13109,20 @@ mod tests {
                 .any(|(_, intent)| matches!(intent, corvo_platform::HotkeyIntent::Command(k) if k == corvo_config::builtin_keys::CLEAR_CLIPBOARD_HISTORY)),
             "an emptied shortcut still bound"
         );
+    }
+
+    #[test]
+    fn only_page_commands_open_in_place() {
+        assert_eq!(
+            builtin_page_command("calculator-history"),
+            Some(LauncherPage::CalculatorHistory)
+        );
+        assert_eq!(
+            builtin_page_command("Calculator History"),
+            Some(LauncherPage::CalculatorHistory)
+        );
+        assert_eq!(builtin_page_command("quit-corvo"), None);
+        assert_eq!(builtin_page_command("open-settings"), None);
     }
 
     #[gpui::test]

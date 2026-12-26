@@ -6,6 +6,7 @@ A native application launcher for macOS, Linux, and Windows. Written in Rust wit
 
 - **Application Launcher**: Start applications with fast search, frecency ranking, custom aliases, and focus-toggle hotkeys.
 - **Window Management**: Tile windows into halves, thirds, and quarters. Configure window gaps and window layout templates.
+- **Switch Windows**: List open windows front first, mark minimized ones, and bring any of them forward.
 - **System Actions & Settings**: Control system settings, dark mode, audio, and displays.
 - **Clipboard History**: Store and search text, code, colors, and images. Paste the first nine entries with Primary+1 to Primary+9.
 - **Calculator**: Evaluate math expressions and convert units and currencies. View calculation history.

@@ -57,10 +57,12 @@ impl PlatformOps for LinuxPlatform {
             ));
         }
 
-        let output = Command::new("wmctrl")
-            .args(["-lp"])
-            .output()
-            .map_err(|error| command_error("run wmctrl", error))?;
+        let output = crate::run_process_with_timeout(
+            "wmctrl",
+            &["-lpx".to_owned()],
+            UTILITY_TIMEOUT,
+        )
+        .map_err(|error| command_error("run wmctrl", error))?;
         if !output.status.success() {
             return Err(PlatformError::Os(format!(
                 "wmctrl could not list windows: {}",
@@ -68,10 +70,21 @@ impl PlatformOps for LinuxPlatform {
             )));
         }
 
-        let windows = String::from_utf8_lossy(&output.stdout)
+        let mut windows: Vec<WindowHandle> = String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(parse_wmctrl_line)
+            .filter(|window| window.pid != Some(std::process::id()))
             .collect();
+        if let Some(stacking) = stacking_order() {
+            order_by_stacking(&mut windows, &stacking);
+        }
+        let deadline = std::time::Instant::now() + STATE_BUDGET;
+        for window in &mut windows {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            window.minimized = is_minimized(window.id);
+        }
         Ok(windows)
     }
 
@@ -86,12 +99,33 @@ impl PlatformOps for LinuxPlatform {
                 "window focus requires an active X11 session and wmctrl".into(),
             ));
         }
-        run_command(
+        let id = format!("0x{:x}", handle.id);
+        // A minimized window carries `_NET_WM_STATE_HIDDEN`, and some
+        // window managers activate it without a restore. Removing the
+        // state is a no-op for a window that is already visible.
+        let _ = crate::run_process_with_timeout(
             "wmctrl",
-            [OsStr::new("-ia"), OsStr::new(&format!("0x{:x}", handle.id))],
+            &[
+                "-ir".to_owned(),
+                id.clone(),
+                "-b".to_owned(),
+                "remove,hidden".to_owned(),
+            ],
+            UTILITY_TIMEOUT,
+        );
+        let output = crate::run_process_with_timeout(
+            "wmctrl",
+            &["-ia".to_owned(), id],
+            UTILITY_TIMEOUT,
         )
-        .map(|_| ())
-        .map_err(|error| PlatformError::Os(format!("could not focus window: {error}")))
+        .map_err(|error| PlatformError::Os(format!("could not focus window: {error}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(PlatformError::Os(format!(
+            "wmctrl could not focus the window: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
     }
 
     fn list_apps(&self) -> PlatformResult<Vec<AppEntry>> {
@@ -1682,11 +1716,19 @@ fn unescape_desktop_value(value: &str) -> String {
     decoded
 }
 
+/// Seconds `wmctrl` or `xprop` gets to answer before the window list
+/// gives up on it.
+const UTILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// One line of `wmctrl -lpx`: window id, desktop, pid, class, host,
+/// title. The pid is `-1` when the window manager does not know it, and
+/// the class is `N/A` when the window sets none.
 fn parse_wmctrl_line(line: &str) -> Option<WindowHandle> {
     let mut fields = line.split_whitespace();
     let id = u64::from_str_radix(fields.next()?.trim_start_matches("0x"), 16).ok()?;
     let _desktop = fields.next()?;
-    let _pid = fields.next()?;
+    let pid = fields.next()?.parse::<u32>().ok().filter(|pid| *pid > 0);
+    let class = app_name_from_class(fields.next()?);
     let _host = fields.next()?;
     let title = fields.collect::<Vec<_>>().join(" ");
     if title.is_empty() {
@@ -1694,9 +1736,103 @@ fn parse_wmctrl_line(line: &str) -> Option<WindowHandle> {
     }
     Some(WindowHandle {
         id,
-        title,
-        app_name: None,
+        pid,
+        app_name: class.or_else(|| pid.and_then(process_name)),
+        title: Some(title),
+        minimized: false,
     })
+}
+
+/// The readable name in a `WM_CLASS` value, which `wmctrl` prints as
+/// `instance.class`. Each part may hold dots of its own, so the last dot
+/// that splits off a plain name wins.
+fn app_name_from_class(class: &str) -> Option<String> {
+    let name = class
+        .rsplit('.')
+        .find(|part| !part.is_empty() && *part != "N/A")
+        .map(str::trim)?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The window state that a minimized window sets.
+const HIDDEN_STATE: &str = "_NET_WM_STATE_HIDDEN";
+/// A single `xprop` query gets this long. It reads local state, so it
+/// answers in a few milliseconds.
+const STATE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// The minimized check stops asking after this long, so a slow window
+/// manager delays the list by a bounded time. Windows left unasked stay
+/// unmarked.
+const STATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
+
+fn parse_minimized_state(xprop_output: &str) -> bool {
+    xprop_output.contains(HIDDEN_STATE)
+}
+
+/// Whether the window manager reports the window as minimized.
+fn is_minimized(id: u64) -> bool {
+    crate::run_process_with_timeout(
+        "xprop",
+        &[
+            "-id".to_owned(),
+            format!("0x{id:x}"),
+            "_NET_WM_STATE".to_owned(),
+        ],
+        STATE_TIMEOUT,
+    )
+    .ok()
+    .is_some_and(|output| parse_minimized_state(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The executable name of a process. Linux truncates it to 15 characters.
+fn process_name(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// Orders windows front first. `wmctrl` lists them in the order the
+/// window manager mapped them, so the stacking order of the root window
+/// decides. A window the root window does not list keeps its place
+/// behind the listed ones.
+fn order_by_stacking(windows: &mut [WindowHandle], stacking: &[u64]) {
+    let position = |id: u64| {
+        stacking
+            .iter()
+            .position(|stacked| *stacked == id)
+            .unwrap_or(stacking.len())
+    };
+    windows.sort_by_key(|window| std::cmp::Reverse(position(window.id)));
+}
+
+/// Parses the ids in the output of `xprop -root
+/// _NET_CLIENT_LIST_STACKING`, which runs from the bottom of the stack
+/// to the top.
+fn parse_stacking_order(xprop_output: &str) -> Option<Vec<u64>> {
+    let (_, ids) = xprop_output.split_once("window id # ")?;
+    Some(
+        ids.split(',')
+            .filter_map(|id| u64::from_str_radix(id.trim().trim_start_matches("0x"), 16).ok())
+            .collect(),
+    )
+}
+
+/// The stacking order of the managed windows, or `None` when `xprop` is
+/// not installed or the window manager publishes no order.
+fn stacking_order() -> Option<Vec<u64>> {
+    let output = crate::run_process_with_timeout(
+        "xprop",
+        &[
+            "-root".to_owned(),
+            "_NET_CLIENT_LIST_STACKING".to_owned(),
+        ],
+        UTILITY_TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_stacking_order(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn command_error(context: &str, error: std::io::Error) -> PlatformError {
@@ -1927,7 +2063,20 @@ pub fn desktop_app_icon(desktop: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_desktop_entry, parse_wmctrl_line};
+    use super::{
+        WindowHandle, app_name_from_class, order_by_stacking, parse_desktop_entry,
+        parse_minimized_state, parse_stacking_order, parse_wmctrl_line,
+    };
+
+    fn window(id: u64) -> WindowHandle {
+        WindowHandle {
+            id,
+            pid: None,
+            app_name: None,
+            title: Some(format!("Window {id}")),
+            minimized: false,
+        }
+    }
 
     #[test]
     fn parses_visible_desktop_application() {
@@ -1947,10 +2096,64 @@ mod tests {
     }
 
     #[test]
-    fn parses_x11_window_id_and_title() {
-        let window = parse_wmctrl_line("0x04600007  0  1234 host Example Window").unwrap();
+    fn parses_x11_window_id_class_and_title() {
+        let window =
+            parse_wmctrl_line("0x04600007  0  1234 org.gnome.Nautilus  host  Example Window")
+                .unwrap();
         assert_eq!(window.id, 0x04600007);
-        assert_eq!(window.title, "Example Window");
+        assert_eq!(window.title.as_deref(), Some("Example Window"));
+        assert_eq!(window.pid, Some(1234));
+        assert_eq!(window.app_name.as_deref(), Some("Nautilus"));
+    }
+
+    #[test]
+    fn a_window_class_of_na_falls_back_to_the_process_name() {
+        assert_eq!(
+            app_name_from_class("org.gnome.Nautilus").as_deref(),
+            Some("Nautilus")
+        );
+        assert_eq!(app_name_from_class("firefox").as_deref(), Some("firefox"));
+        assert_eq!(app_name_from_class("N/A"), None);
+        assert_eq!(app_name_from_class(""), None);
+        let window = parse_wmctrl_line("0x04600007  0  -1 N/A  host  Title").unwrap();
+        assert_eq!(window.app_name, None);
+    }
+
+    #[test]
+    fn a_window_without_a_pid_has_no_app() {
+        let window = parse_wmctrl_line("0x04600007  1  -1 N/A host Title").unwrap();
+        assert_eq!(window.pid, None);
+        assert_eq!(window.app_name, None);
+        assert_eq!(window.title.as_deref(), Some("Title"));
+        assert!(parse_wmctrl_line("0x04600007  1  12 N/A host ").is_none());
+    }
+
+    #[test]
+    fn a_hidden_window_state_marks_the_window_minimized() {
+        assert!(parse_minimized_state(
+            "_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN\n"
+        ));
+        assert!(!parse_minimized_state("_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT\n"));
+        assert!(!parse_minimized_state("_NET_WM_STATE:  not found.\n"));
+    }
+
+    #[test]
+    fn parses_the_stacking_order_from_the_bottom_up() {
+        let order = parse_stacking_order(
+            "_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x1c00007, 0x1e00007, 0x2200003\n",
+        )
+        .unwrap();
+        assert_eq!(order, [0x1c00007, 0x1e00007, 0x2200003]);
+        assert!(parse_stacking_order("_NET_CLIENT_LIST_STACKING:  no such property on any window.\n").is_none());
+    }
+
+    /// `_NET_CLIENT_LIST_STACKING` ends with the front window.
+    #[test]
+    fn orders_the_front_window_first_and_unlisted_windows_last() {
+        let mut windows = [window(0x2200003), window(0x9999999), window(0x1c00007), window(0x1e00007)];
+        order_by_stacking(&mut windows, &[0x1c00007, 0x1e00007, 0x2200003]);
+        let ids: Vec<u64> = windows.iter().map(|window| window.id).collect();
+        assert_eq!(ids, [0x2200003, 0x1e00007, 0x1c00007, 0x9999999]);
     }
 
     #[test]

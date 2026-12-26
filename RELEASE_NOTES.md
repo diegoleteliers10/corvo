@@ -1,3 +1,24 @@
+# Corvo 0.7.3
+
+Switch Windows, faster rendering and search, and macOS and Windows releases.
+
+## Switch Windows
+
+- Type `switch` to list the open windows in front-to-back order. Enter brings the chosen window to the front.
+- Add words after `switch` to filter by app name or window title. Add `sort:oldest` to run the list back to front.
+- The launcher shows window titles when macOS grants Accessibility access.
+
+## Rendering and async
+
+- The result list renders only visible rows, so typing and scrolling stay fast with long lists.
+- A new keystroke cancels the stale search. Command searches and slow file reads run off the UI thread.
+- Calculator history opens on the live panel. The panel no longer closes before the page appears.
+- On Linux X11, the launcher takes input focus when it opens, so keyboard shortcuts work with more window managers.
+
+## Releases
+
+- macOS and Linux builds and release assets remain active. Windows builds and release assets stay disabled.
+
 # Corvo 0.7.2
 
 The version Corvo reports is now the real one, and calculator history has its own page.

@@ -130,10 +130,24 @@ pub enum NativeAction {
     OpenDictionary,
 }
 
+/// The identity of one desktop window, in the terms `corvo-platform`
+/// names it. A result id carries these two values, so a row can still
+/// name its window after the list that produced it is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRef {
+    /// The OS window id: a CGWindowID, an HWND, or an X11 window id.
+    pub id: u64,
+    /// The process that owns the window, when the OS reports it.
+    pub pid: Option<u32>,
+}
+
 /// What the launcher does after the user picks a result.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(PathBuf),
+    /// Brings one window to the front and closes the launcher without
+    /// handing focus back to the app that was frontmost before.
+    FocusWindow(WindowRef),
     OpenAppUninstaller {
         name: String,
         path: PathBuf,
@@ -356,6 +370,23 @@ pub trait Command: Send + Sync {
     /// When set, the command only answers queries that start with it.
     fn prefix(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Whether root search probes this command's [`prefix`](Self::prefix)
+    /// for rows. A prefix command whose entry row another command
+    /// emits, such as a feature row from [`FEATURE_COMMANDS`], returns
+    /// `false`. Its rows then appear only when the typed query selects
+    /// the prefix.
+    fn offers_root_rows(&self) -> bool {
+        true
+    }
+
+    /// Whether the launcher records a visit for this command's results.
+    /// Frecency keys on the result id, so a command whose ids name short
+    /// lived things, such as open windows, returns `false` and keeps the
+    /// store bounded. The rows still rank; they just gain no boost.
+    fn records_frecency(&self) -> bool {
+        true
     }
 
     /// Must stay non-blocking. Slow work runs on a background task that
