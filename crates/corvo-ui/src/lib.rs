@@ -1852,6 +1852,10 @@ impl Launcher {
             if window.is_window_active() {
                 launcher.activated_once = true;
             } else if launcher.activated_once {
+                // X11 window managers can deactivate the panel briefly while
+                // it maps and takes input focus. Dismissing here closes it
+                // right after it opens. Escape and actions close it instead.
+                #[cfg(not(target_os = "linux"))]
                 launcher.dismiss(window);
             }
         });
