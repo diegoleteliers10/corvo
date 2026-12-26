@@ -137,7 +137,7 @@ fn rescue_alias_matches(
     if q_folded.is_empty() {
         return;
     }
-    for result in cached_initial_results() {
+    for result in cached_initial_results().iter() {
         let Some(alias) = settings
             .result_item(&result.id, &result.title)
             .and_then(|item| item.alias.as_deref())
@@ -151,7 +151,7 @@ fn rescue_alias_matches(
         if results.iter().any(|existing| existing.id == result.id) {
             continue;
         }
-        let mut result = result;
+        let mut result = result.clone();
         // A rescued row never went through its command's own scoring, so it
         // carries no quality signal. A partial alias match gets a fixed
         // score: the ranking stage already tells an exact alias from a
@@ -266,11 +266,13 @@ fn apply_result_preferences(
         })
     });
 
-    let mut sorted_results = Vec::with_capacity(results.len());
-    for idx in indices {
-        sorted_results.push(results[idx].clone());
-    }
-    *results = sorted_results;
+    // Apply the ranking as a permutation so no row is cloned.
+    let mut slots: Vec<Option<SearchResult>> = results.drain(..).map(Some).collect();
+    results.extend(
+        indices
+            .into_iter()
+            .map(|idx| slots[idx].take().expect("each index appears once")),
+    );
 }
 
 fn cached_query_results(
@@ -279,12 +281,13 @@ fn cached_query_results(
     fallback_enabled: bool,
 ) -> Vec<SearchResult> {
     let mut results: Vec<_> = cached_initial_results()
-        .into_iter()
-        .filter_map(|mut result| {
+        .iter()
+        .filter_map(|result| {
             let score = corvo_core::search_match_score(
                 query,
                 &[&result.title, result.subtitle.as_deref().unwrap_or("")],
             )?;
+            let mut result = result.clone();
             result.score = score;
             Some(result)
         })
@@ -314,8 +317,9 @@ pub(crate) struct StoreGlobal(pub std::sync::Arc<dyn DataStore>);
 
 impl Global for StoreGlobal {}
 
-static INITIAL_RESULTS: std::sync::OnceLock<std::sync::RwLock<Vec<SearchResult>>> =
-    std::sync::OnceLock::new();
+static INITIAL_RESULTS: std::sync::OnceLock<
+    std::sync::RwLock<std::sync::Arc<Vec<SearchResult>>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
 fn windows_icon_ready_channel() -> &'static (smol::channel::Sender<()>, smol::channel::Receiver<()>)
@@ -358,9 +362,9 @@ pub fn preload_initial_results(registry: &CommandRegistry, store: std::sync::Arc
         for path in icon_paths.iter().take(24) {
             let _ = windows_render_icon(path);
         }
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = results;
+            *lock = std::sync::Arc::new(results);
         }
         std::thread::spawn(move || {
             for path in icon_paths.iter().skip(24) {
@@ -372,19 +376,19 @@ pub fn preload_initial_results(registry: &CommandRegistry, store: std::sync::Arc
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = results;
+            *lock = std::sync::Arc::new(results);
         }
     }
 }
 
-pub fn cached_initial_results() -> Vec<SearchResult> {
+pub fn cached_initial_results() -> std::sync::Arc<Vec<SearchResult>> {
     INITIAL_RESULTS
         .get()
         .and_then(|lock| lock.read().ok())
         .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()))
 }
 
 struct LauncherWindow(WindowHandle<Launcher>);
@@ -1836,7 +1840,7 @@ impl Launcher {
             extension_button_focus: 0,
             extension_form: ExtensionFormState::default(),
             cursor_visible: true,
-            results: cached_initial_results(),
+            results: cached_initial_results().as_ref().clone(),
             selected: 0,
             search_seq: 0,
             results_scroll_handle: ScrollHandle::new(),
@@ -3224,7 +3228,7 @@ impl Launcher {
         self.force_expanded = false;
         self.cursor_idx = 0;
         self.cursor_visible = true;
-        self.results = cached_initial_results();
+        self.results = cached_initial_results().as_ref().clone();
         self.rebuild_root_flat_items();
         self.selected = 0;
         self.actions_open = false;
@@ -4346,7 +4350,7 @@ impl Launcher {
         let fallback_enabled = self.store.command_enabled("web-search-fallback");
         let max_results = if query.is_empty() { 2000 } else { 100 };
         if query.is_empty() {
-            self.results = cached_initial_results();
+            self.results = cached_initial_results().as_ref().clone();
             apply_result_preferences(&mut self.results, &settings, "");
             self.rebuild_root_flat_items();
             self.selected = 0;
@@ -4466,40 +4470,43 @@ impl Launcher {
                 }
             }
 
-            let mut fast_results = results.clone();
-            if query.is_empty() {
-                fast_results.retain(|result| {
-                    let command_id = result.id.split(':').next().unwrap_or_default();
-                    ctx.store
-                        .as_ref()
-                        .is_some_and(|store| store.show_command_in_launcher(command_id))
-                });
-            }
-            // An exact alias match must surface even when the alias
-            // text cannot fuzzy-match its own row: pull those rows in
-            // from the cached empty-query list before ranking.
-            if !query.is_empty() && scoped_command_id.is_none() {
-                rescue_alias_matches(&mut fast_results, &search_settings, &query);
-            }
-            apply_result_preferences(&mut fast_results, &search_settings, &query);
-            if !query.is_empty() {
-                let has_confident_match = fast_results
-                    .first()
-                    .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
-                let limit = if has_confident_match {
-                    max_results.saturating_sub(2)
-                } else {
-                    MAX_WEAK_SEARCH_RESULTS
-                };
-                fast_results.truncate(limit);
-                if scoped_command_id.is_none() && fallback_enabled {
-                    fast_results.extend(corvo_web_search_fallback::search_results(&query));
+            // The ranking and publish steps are shared by the 20ms window
+            // and the final slow-command update.
+            let finish = |rows: &mut Vec<SearchResult>| {
+                if query.is_empty() {
+                    rows.retain(|result| {
+                        let command_id = result.id.split(':').next().unwrap_or_default();
+                        ctx.store
+                            .as_ref()
+                            .is_some_and(|store| store.show_command_in_launcher(command_id))
+                    });
                 }
-                apply_result_preferences(&mut fast_results, &search_settings, &query);
-            } else {
-                fast_results.truncate(max_results);
-            }
-            if !query.is_empty() || received == search_count {
+                // An exact alias match must surface even when the alias
+                // text cannot fuzzy-match its own row: pull those rows in
+                // from the cached empty-query list before ranking.
+                if !query.is_empty() && scoped_command_id.is_none() {
+                    rescue_alias_matches(rows, &search_settings, &query);
+                }
+                apply_result_preferences(rows, &search_settings, &query);
+                if !query.is_empty() {
+                    let has_confident_match = rows
+                        .first()
+                        .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
+                    let limit = if has_confident_match {
+                        max_results.saturating_sub(2)
+                    } else {
+                        MAX_WEAK_SEARCH_RESULTS
+                    };
+                    rows.truncate(limit);
+                    if scoped_command_id.is_none() && fallback_enabled {
+                        rows.extend(corvo_web_search_fallback::search_results(&query));
+                    }
+                    apply_result_preferences(rows, &search_settings, &query);
+                } else {
+                    rows.truncate(max_results);
+                }
+            };
+            let mut publish = |rows: Vec<SearchResult>| {
                 let _ = this.update(cx, |launcher, cx| {
                     if launcher.search_seq != seq {
                         return;
@@ -4507,7 +4514,7 @@ impl Launcher {
                     if query.is_empty() {
                         if let Some(cell) = INITIAL_RESULTS.get() {
                             if let Ok(mut lock) = cell.write() {
-                                *lock = fast_results.clone();
+                                *lock = std::sync::Arc::new(rows.clone());
                             }
                         }
                     }
@@ -4517,7 +4524,7 @@ impl Launcher {
                     } else {
                         None
                     };
-                    launcher.results = fast_results;
+                    launcher.results = rows;
                     launcher.rebuild_root_flat_items();
                     if let Some(ref id) = prev_id {
                         launcher.selected = launcher
@@ -4534,78 +4541,29 @@ impl Launcher {
                     launcher.actions_filter = String::new();
                     cx.notify();
                 });
+            };
+
+            let all_received = received == search_count;
+            if !query.is_empty() || all_received {
+                finish(&mut results);
+                if all_received {
+                    publish(results);
+                    return;
+                }
+                publish(results.clone());
             }
 
             // If a slow command (like disk search) took longer than 20ms, await it and perform a final update
-            if received < search_count {
-                while received < search_count {
-                    if let Ok(batch) = receiver.recv().await {
-                        results.extend(batch);
-                        received += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if query.is_empty() {
-                    results.retain(|result| {
-                        let command_id = result.id.split(':').next().unwrap_or_default();
-                        ctx.store
-                            .as_ref()
-                            .is_some_and(|store| store.show_command_in_launcher(command_id))
-                    });
-                }
-                apply_result_preferences(&mut results, &search_settings, &query);
-                if !query.is_empty() {
-                    let has_confident_match = results
-                        .first()
-                        .is_some_and(|result| result.score >= CONFIDENT_SEARCH_SCORE);
-                    let limit = if has_confident_match {
-                        max_results.saturating_sub(2)
-                    } else {
-                        MAX_WEAK_SEARCH_RESULTS
-                    };
-                    results.truncate(limit);
-                    if scoped_command_id.is_none() && fallback_enabled {
-                        results.extend(corvo_web_search_fallback::search_results(&query));
-                    }
-                    apply_result_preferences(&mut results, &search_settings, &query);
+            while received < search_count {
+                if let Ok(batch) = receiver.recv().await {
+                    results.extend(batch);
+                    received += 1;
                 } else {
-                    results.truncate(max_results);
+                    break;
                 }
-                let _ = this.update(cx, |launcher, cx| {
-                    if launcher.search_seq == seq {
-                        if query.is_empty() {
-                            if let Some(cell) = INITIAL_RESULTS.get() {
-                                if let Ok(mut lock) = cell.write() {
-                                    *lock = results.clone();
-                                }
-                            }
-                        }
-                        let prev_selected = launcher.selected;
-                        let prev_id = if prev_selected > 0 {
-                            launcher.selected_result().map(|r| r.id.clone())
-                        } else {
-                            None
-                        };
-                        launcher.results = results;
-                        launcher.rebuild_root_flat_items();
-                        if let Some(ref id) = prev_id {
-                            launcher.selected = launcher
-                                .results
-                                .iter()
-                                .position(|r| &r.id == id)
-                                .unwrap_or(0);
-                        } else {
-                            launcher.selected = 0;
-                            launcher.results_scroll_handle.scroll_to_item(0);
-                        }
-                        launcher.actions_open = false;
-                        launcher.actions = Vec::new();
-                        launcher.actions_filter = String::new();
-                        cx.notify();
-                    }
-                });
             }
+            finish(&mut results);
+            publish(results);
         })
         .detach();
     }
@@ -6742,7 +6700,7 @@ impl Launcher {
         }
         let selected_opt = self.selected_result().cloned().or_else(|| {
             if self.is_compact_collapsed() {
-                let mut initial = cached_initial_results();
+                let mut initial = cached_initial_results().as_ref().clone();
                 let settings = corvo_config::Settings::load();
                 apply_result_preferences(&mut initial, &settings, "");
                 initial.into_iter().next()
@@ -12309,7 +12267,7 @@ fn open_launcher_for(page: LauncherPage, query: String, cx: &mut App) {    corvo
         launcher.previous_app = previous_pid;
         launcher.previous_app_name = previous_name;
         if launcher.page == LauncherPage::Root && launcher.results.is_empty() {
-            launcher.results = cached_initial_results();
+            launcher.results = cached_initial_results().as_ref().clone();
         }
         launcher.rebuild_root_flat_items();
         launcher.results_scroll_handle.scroll_to_item(0);
@@ -12442,9 +12400,9 @@ mod tests {
         let _guard = initial_results_mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+        let cell = INITIAL_RESULTS.get_or_init(|| std::sync::RwLock::new(std::sync::Arc::new(Vec::new())));
         if let Ok(mut lock) = cell.write() {
-            *lock = rows;
+            *lock = std::sync::Arc::new(rows);
         }
         test();
     }
