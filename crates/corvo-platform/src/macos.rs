@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use objc2::runtime::AnyObject;
 use objc2::AnyThread;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
@@ -14,7 +15,8 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL,
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    NSURL,
 };
 
 use super::{
@@ -29,6 +31,7 @@ thread_local! {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventSourceCreate(state_id: i32) -> *mut std::ffi::c_void;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut std::ffi::c_void;
     fn CGEventCreateKeyboardEvent(
         source: *mut std::ffi::c_void,
         virtual_key: u16,
@@ -37,6 +40,7 @@ extern "C" {
     fn CGEventSetFlags(event: *mut std::ffi::c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
     fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CFEqual(cf1: *const std::ffi::c_void, cf2: *const std::ffi::c_void) -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGEventCreate(source: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
@@ -60,6 +64,7 @@ extern "C" {
 extern "C" {
     pub static kCFBooleanTrue: *const std::ffi::c_void;
     pub static kCFBooleanFalse: *const std::ffi::c_void;
+    fn CFBooleanGetValue(boolean: *const std::ffi::c_void) -> bool;
 }
 
 // ApplicationServices FFI for Accessibility trust check and AXUIElement window manipulation
@@ -80,6 +85,10 @@ extern "C" {
     fn AXUIElementSetMessagingTimeout(
         element: *mut std::ffi::c_void,
         timeout_in_seconds: f32,
+    ) -> i32;
+    fn AXUIElementPerformAction(
+        element: *mut std::ffi::c_void,
+        action: *const std::ffi::c_void,
     ) -> i32;
     fn AXValueCreate(value_type: u32, value_ptr: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn AXValueGetValue(
@@ -154,11 +163,11 @@ impl PlatformOps for MacPlatform {
     }
 
     fn list_windows(&self) -> PlatformResult<Vec<WindowHandle>> {
-        Err(unimplemented_os("list_windows"))
+        Ok(switchable_windows())
     }
 
-    fn focus_window(&self, _handle: &WindowHandle) -> PlatformResult<()> {
-        Err(unimplemented_os("focus_window"))
+    fn focus_window(&self, handle: &WindowHandle) -> PlatformResult<()> {
+        bring_window_forward(handle)
     }
 
     fn list_apps(&self) -> PlatformResult<Vec<AppEntry>> {
@@ -1021,6 +1030,532 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
         );
         AXIsProcessTrustedWithOptions(&*dict as *const _ as *const std::ffi::c_void)
     }
+}
+
+/// Hands activation to an app and leaves its windows in their stacking
+/// order. [`activate_app`] brings every window forward, which suits app
+/// switching and undoes the stacking a window switch must keep.
+#[allow(deprecated)]
+fn activate_app_in_place(pid: i32) {
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+}
+
+/// A Core Foundation object this code owns: a +1 reference from a
+/// `Create`, `Copy`, or `Retain` call.
+struct OwnedCF(*mut std::ffi::c_void);
+
+impl OwnedCF {
+    fn new(pointer: *mut std::ffi::c_void) -> Option<Self> {
+        (!pointer.is_null()).then_some(Self(pointer))
+    }
+}
+
+impl Drop for OwnedCF {
+    fn drop(&mut self) {
+        // SAFETY: `new` only wraps +1 references.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// A running app with a Dock icon. Agents and system services own
+/// windows that a user does not switch to, so only these are listed.
+struct RegularApp {
+    pid: i32,
+    name: Option<String>,
+}
+
+/// The running apps a user switches between, in launch order.
+fn regular_apps() -> Vec<RegularApp> {
+    let running = NSWorkspace::sharedWorkspace().runningApplications();
+    (0..running.count())
+        .map(|index| running.objectAtIndex(index))
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        .filter(|app| app.processIdentifier() != std::process::id() as libc::pid_t)
+        .map(|app| RegularApp {
+            pid: app.processIdentifier(),
+            name: app
+                .localizedName()
+                .map(|name| name.to_string())
+                .filter(|name| !name.trim().is_empty()),
+        })
+        .collect()
+}
+
+/// One window that is on screen. Core Graphics lists on-screen windows
+/// in stacking order, so the first entry is the window in front.
+struct OnScreenWindow {
+    id: u64,
+    pid: i32,
+}
+
+/// Windows with a smaller edge are strips such as a 1470x33 status bar,
+/// which a user does not switch to. The value comes from a listing of
+/// every layer 0 window on macOS 27.
+const MINIMUM_SWITCHABLE_EDGE: f64 = 50.0;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const K_CG_WINDOW_LAYER_NORMAL: f64 = 0.0;
+
+fn on_screen_windows(apps: &[RegularApp]) -> Vec<OnScreenWindow> {
+    let mut windows = Vec::new();
+    // SAFETY: each call gets the arguments Core Graphics documents.
+    // `list` is a +1 reference and is released once at the end.
+    unsafe {
+        let list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if list.is_null() {
+            return windows;
+        }
+        let records = &*list.cast::<NSArray<AnyObject>>();
+        for index in 0..records.count() {
+            let record = records.objectAtIndex(index);
+            let info = &*std::ptr::from_ref(&*record).cast::<NSDictionary<NSString, AnyObject>>();
+            if cg_number(info, "kCGWindowLayer") != Some(K_CG_WINDOW_LAYER_NORMAL) {
+                continue;
+            }
+            let Some(pid) = cg_number(info, "kCGWindowOwnerPID").map(|pid| pid as i32) else {
+                continue;
+            };
+            let Some(app) = apps.iter().find(|app| app.pid == pid) else {
+                continue;
+            };
+            let (Some(id), Some(bounds)) = (
+                cg_number(info, "kCGWindowNumber"),
+                cg_dictionary(info, "kCGWindowBounds"),
+            ) else {
+                continue;
+            };
+            let (Some(width), Some(height)) =
+                (cg_number(bounds, "Width"), cg_number(bounds, "Height"))
+            else {
+                continue;
+            };
+            if width < MINIMUM_SWITCHABLE_EDGE || height < MINIMUM_SWITCHABLE_EDGE {
+                continue;
+            }
+            windows.push(OnScreenWindow {
+                id: id as u64,
+                pid: app.pid,
+            });
+        }
+        CFRelease(list);
+    }
+    windows
+}
+
+/// A number from a Core Graphics window record. Each key has one
+/// documented type, so a missing key is the only failure.
+///
+/// # Safety
+///
+/// The value stored under `key` must be a number.
+unsafe fn cg_number(record: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<f64> {
+    // SAFETY: the caller upholds the value type.
+    let value = record.objectForKey(&NSString::from_str(key))?;
+    let number = &*std::ptr::from_ref(&*value).cast::<NSNumber>();
+    Some(number.doubleValue())
+}
+
+/// The dictionary stored under `key` of a Core Graphics window record.
+///
+/// # Safety
+///
+/// The value stored under `key` must be a dictionary.
+unsafe fn cg_dictionary<'a>(
+    record: &'a NSDictionary<NSString, AnyObject>,
+    key: &str,
+) -> Option<&'a NSDictionary<NSString, AnyObject>> {
+    // SAFETY: the caller upholds the value type.
+    let value = record.objectForKey(&NSString::from_str(key))?;
+    Some(&*std::ptr::from_ref(&*value).cast::<NSDictionary<NSString, AnyObject>>())
+}
+
+/// One window as Accessibility reports it.
+#[derive(Clone)]
+struct AccessibleWindow {
+    id: u64,
+    title: String,
+    minimized: bool,
+}
+
+/// Seconds one Accessibility read may take. A busy app answers late, and
+/// a read that gives up loses the title of that window.
+const AX_READ_TIMEOUT_SECS: f32 = 0.25;
+/// Seconds one Accessibility action may take, such as a raise.
+const AX_ACTION_TIMEOUT_SECS: f32 = 1.0;
+/// Time spent listing before the apps that are left are skipped. One
+/// hung app must not hold the whole list.
+const AX_LISTING_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+/// Time an app gets to become frontmost after activation.
+const AX_ACTIVATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `_AXUIElementGetWindow` is not a public API. It is looked up by
+/// name, because a static link would stop Corvo from launching on a
+/// macOS that removes the symbol.
+type WindowIdReader = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> i32;
+
+fn window_id_reader() -> Option<WindowIdReader> {
+    static READER: std::sync::OnceLock<Option<WindowIdReader>> = std::sync::OnceLock::new();
+    *READER.get_or_init(|| {
+        // SAFETY: `dlsym` returns the address of `_AXUIElementGetWindow`
+        // or null. The cast holds while the symbol keeps this C
+        // signature, which was checked on macOS 27.
+        unsafe {
+            std::mem::transmute(libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"_AXUIElementGetWindow".as_ptr(),
+            ))
+        }
+    })
+}
+
+/// Copies one attribute of an Accessibility element.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef.
+unsafe fn ax_copy(element: *mut std::ffi::c_void, attribute: &str) -> Option<OwnedCF> {
+    let name = NSString::from_str(attribute);
+    let mut value: *const std::ffi::c_void = std::ptr::null();
+    // SAFETY: `element` is live, and `value` only receives a +1 reference.
+    let copied = unsafe {
+        AXUIElementCopyAttributeValue(element, std::ptr::from_ref(&*name).cast(), &mut value) == 0
+    };
+    copied.then(|| OwnedCF::new(value.cast_mut())).flatten()
+}
+
+/// A string attribute of an Accessibility element.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef whose `attribute` is a string.
+unsafe fn ax_string(element: *mut std::ffi::c_void, attribute: &str) -> Option<String> {
+    // SAFETY: the caller upholds the value type.
+    let value = unsafe { ax_copy(element, attribute) }?;
+    // SAFETY: the attribute value is a CFString, which NSString reads.
+    Some(unsafe { &*value.0.cast::<NSString>() }.to_string())
+}
+
+/// A boolean attribute of an Accessibility element.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef whose `attribute` is a boolean.
+unsafe fn ax_bool(element: *mut std::ffi::c_void, attribute: &str) -> Option<bool> {
+    // SAFETY: the caller upholds the value type.
+    let value = unsafe { ax_copy(element, attribute) }?;
+    // SAFETY: the attribute value is a CFBoolean.
+    Some(unsafe { CFBooleanGetValue(value.0) })
+}
+
+/// The Core Graphics window id of an Accessibility window element.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef.
+unsafe fn ax_window_id(element: *mut std::ffi::c_void, read_id: WindowIdReader) -> Option<u64> {
+    let mut id = 0u32;
+    // SAFETY: `read_id` is `_AXUIElementGetWindow`, called with a live
+    // element and a valid out-pointer.
+    (unsafe { read_id(element, &mut id) } == 0).then_some(u64::from(id))
+}
+
+/// The Accessibility window elements of one app. The elements belong to
+/// the array that Accessibility returned, so they live as long as this
+/// value does.
+struct AppWindows {
+    array: OwnedCF,
+}
+
+impl AppWindows {
+    /// The number of window elements of the app.
+    fn count(&self) -> usize {
+        // SAFETY: `array` holds the CFArray of AXUIElementRef values
+        // that Accessibility returned.
+        unsafe { (*self.array.0.cast::<NSArray<AnyObject>>()).count() }
+    }
+
+    /// The window element at `index`.
+    ///
+    /// # Safety
+    ///
+    /// The pointer is valid only while `self` lives.
+    unsafe fn element(&self, index: usize) -> *mut std::ffi::c_void {
+        // SAFETY: `index` is below `count`, and each array entry is an
+        // AXUIElementRef.
+        unsafe {
+            std::ptr::from_ref(&*(*self.array.0.cast::<NSArray<AnyObject>>()).objectAtIndex(index))
+                .cast::<std::ffi::c_void>()
+                .cast_mut()
+        }
+    }
+}
+
+/// The window elements of an app, or `None` when Accessibility cannot
+/// list them.
+fn app_windows(pid: i32) -> Option<AppWindows> {
+    // SAFETY: the call returns a +1 reference for a pid, or null.
+    let app = unsafe { OwnedCF::new(AXUIElementCreateApplication(pid))? };
+    let attribute = NSString::from_str("AXWindows");
+    let mut value: *const std::ffi::c_void = std::ptr::null();
+    // SAFETY: `app` is live, and `value` only receives a +1 reference.
+    unsafe {
+        AXUIElementSetMessagingTimeout(app.0, AX_READ_TIMEOUT_SECS);
+        if AXUIElementCopyAttributeValue(app.0, std::ptr::from_ref(&*attribute).cast(), &mut value)
+            != 0
+        {
+            return None;
+        }
+    }
+    Some(AppWindows {
+        array: OwnedCF::new(value.cast_mut())?,
+    })
+}
+
+/// One element of the window list of an app.
+///
+/// `None` is an element that is not a named window of the app, such as
+/// the desktop that Finder lists, or one whose name Accessibility
+/// cannot read. The list goes on, so one unreadable window does not
+/// hide the windows behind it.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef.
+unsafe fn accessible_window(
+    element: *mut std::ffi::c_void,
+    read_id: WindowIdReader,
+) -> Option<AccessibleWindow> {
+    // SAFETY: the attributes are read from a live element, and each
+    // read upholds its value type.
+    unsafe {
+        AXUIElementSetMessagingTimeout(element, AX_READ_TIMEOUT_SECS);
+        if ax_string(element, "AXRole").as_deref() != Some("AXWindow") {
+            return None;
+        }
+        let title = ax_string(element, "AXTitle")?;
+        if title.trim().is_empty() {
+            return None;
+        }
+        let id = ax_window_id(element, read_id)?;
+        Some(AccessibleWindow {
+            id,
+            title,
+            minimized: ax_bool(element, "AXMinimized").unwrap_or(false),
+        })
+    }
+}
+
+/// The titled windows of one app, front window first. A window is read
+/// only while the listing budget lasts, so a hung app cannot hold the
+/// list.
+fn accessible_windows(pid: i32, deadline: std::time::Instant) -> Vec<AccessibleWindow> {
+    let mut windows = Vec::new();
+    let Some(read_id) = window_id_reader() else {
+        return windows;
+    };
+    let Some(app) = app_windows(pid) else {
+        return windows;
+    };
+    for index in 0..app.count() {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        // SAFETY: the element is live while `app` is.
+        let element = unsafe { app.element(index) };
+        // SAFETY: `element` is a live AXUIElementRef.
+        if let Some(window) = unsafe { accessible_window(element, read_id) } {
+            windows.push(window);
+        }
+    }
+    windows
+}
+
+/// The Accessibility element of one window of an app. `None` when the
+/// permission is missing or the app no longer lists the window.
+fn accessible_window_element(pid: i32, id: u64) -> Option<OwnedCF> {
+    if !is_accessibility_trusted(false) {
+        return None;
+    }
+    let read_id = window_id_reader()?;
+    let app = app_windows(pid)?;
+    for index in 0..app.count() {
+        // SAFETY: the element is live while `app` is.
+        let element = unsafe { app.element(index) };
+        // SAFETY: `element` is a live AXUIElementRef.
+        let (role, element_id) =
+            unsafe { (ax_string(element, "AXRole"), ax_window_id(element, read_id)) };
+        if role.as_deref() == Some("AXWindow") && element_id == Some(id) {
+            // SAFETY: `element` is live, and `CFRetain` hands back the
+            // same pointer with one more reference.
+            return unsafe { OwnedCF::new(CFRetain(element).cast_mut()) };
+        }
+    }
+    None
+}
+
+/// Raises an Accessibility window above the other windows of its app and
+/// makes it the main window.
+///
+/// # Safety
+///
+/// `element` must be a live AXUIElementRef for a window.
+unsafe fn raise_window(element: *mut std::ffi::c_void) {
+    let raise = NSString::from_str("AXRaise");
+    let main = NSString::from_str("AXMain");
+    // SAFETY: `AXRaise` is an action and `AXMain` a settable attribute
+    // of a live window element.
+    unsafe {
+        AXUIElementPerformAction(element, std::ptr::from_ref(&*raise).cast());
+        AXUIElementSetAttributeValue(element, std::ptr::from_ref(&*main).cast(), kCFBooleanTrue);
+    }
+}
+
+/// Waits until an app is frontmost. Activation completes some time after
+/// `activateWithOptions` returns.
+fn wait_until_frontmost(pid: i32) -> bool {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+    let deadline = std::time::Instant::now() + AX_ACTIVATION_BUDGET;
+    loop {
+        let frontmost = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| app.processIdentifier() == pid);
+        if frontmost || std::time::Instant::now() >= deadline {
+            return frontmost;
+        }
+        std::thread::sleep(STEP);
+    }
+}
+
+/// The windows a user can switch to, front window first.
+///
+/// Core Graphics gives the on-screen windows in stacking order and no
+/// titles. Accessibility names the windows it can read and adds the
+/// titled windows that are off screen, such as minimized ones, behind
+/// the on-screen windows. Without the Accessibility permission the
+/// titles stay unknown and the off-screen windows are left out.
+pub fn switchable_windows() -> Vec<WindowHandle> {
+    let apps = regular_apps();
+    let on_screen = on_screen_windows(&apps);
+    let named = is_accessibility_trusted(false) && window_id_reader().is_some();
+    let deadline = std::time::Instant::now() + AX_LISTING_BUDGET;
+    let accessible: Vec<Vec<AccessibleWindow>> = apps
+        .iter()
+        .map(|app| {
+            if named {
+                accessible_windows(app.pid, deadline)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let app_of = |pid: i32| apps.iter().position(|app| app.pid == pid);
+    let mut handles: Vec<WindowHandle> = on_screen
+        .iter()
+        .filter_map(|window| {
+            let index = app_of(window.pid)?;
+            let candidate = accessible[index]
+                .iter()
+                .find(|candidate| candidate.id == window.id);
+            Some(WindowHandle {
+                id: window.id,
+                pid: u32::try_from(window.pid).ok(),
+                app_name: apps[index].name.clone(),
+                title: candidate.map(|candidate| candidate.title.clone()),
+                minimized: candidate.is_some_and(|candidate| candidate.minimized),
+            })
+        })
+        .collect();
+    if !named {
+        return handles;
+    }
+
+    // Apps with a window on screen come first, in the order of their
+    // front window. The rest follow in launch order.
+    let front_position = |index: usize| {
+        on_screen
+            .iter()
+            .position(|window| apps[index].pid == window.pid)
+            .unwrap_or(usize::MAX)
+    };
+    let mut order: Vec<usize> = (0..apps.len()).collect();
+    order.sort_by_key(|index| (front_position(*index), *index));
+    let on_screen_ids: std::collections::HashSet<u64> =
+        on_screen.iter().map(|window| window.id).collect();
+    for index in order {
+        for window in &accessible[index] {
+            if on_screen_ids.contains(&window.id) {
+                continue;
+            }
+            handles.push(WindowHandle {
+                id: window.id,
+                pid: u32::try_from(apps[index].pid).ok(),
+                app_name: apps[index].name.clone(),
+                title: Some(window.title.clone()),
+                minimized: window.minimized,
+            });
+        }
+    }
+    handles
+}
+
+/// Brings one window to the front and gives it the focus. A minimized
+/// window is restored first. Without an Accessibility element for the
+/// window, the app is activated and its own front window comes forward.
+pub fn bring_window_forward(handle: &WindowHandle) -> PlatformResult<()> {
+    let pid = handle
+        .pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .ok_or_else(|| PlatformError::Os("the window has no owning app".into()))?;
+    if pid == std::process::id() as libc::pid_t {
+        return Err(PlatformError::Os(
+            "Corvo cannot switch to its own window".into(),
+        ));
+    }
+    if NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_none() {
+        return Err(PlatformError::Os(
+            "the app that owns the window has quit".into(),
+        ));
+    }
+    let element = accessible_window_element(pid, handle.id);
+    if let Some(element) = &element {
+        let minimized = NSString::from_str("AXMinimized");
+        // SAFETY: `element` is a live window element that this function
+        // owns, and `AXMinimized` is a settable boolean attribute.
+        unsafe {
+            AXUIElementSetMessagingTimeout(element.0, AX_ACTION_TIMEOUT_SECS);
+            if ax_bool(element.0, "AXMinimized") == Some(true) {
+                AXUIElementSetAttributeValue(
+                    element.0,
+                    std::ptr::from_ref(&*minimized).cast(),
+                    kCFBooleanFalse,
+                );
+            }
+        }
+    }
+    activate_app_in_place(pid);
+    // The raise comes after the activation so that the window the app
+    // had in front does not cover the chosen one. Activation can land
+    // late, so the raise runs once more when it does.
+    let Some(element) = element else {
+        return Ok(());
+    };
+    // SAFETY: `element` is a live window element that this function owns.
+    unsafe {
+        raise_window(element.0);
+        if !wait_until_frontmost(pid) {
+            return Err(PlatformError::Os(format!(
+                "macOS did not bring app {pid} to the front"
+            )));
+        }
+        raise_window(element.0);
+    }
+    Ok(())
 }
 
 /// Queries whether the process is authorized to access macOS Calendars with full access.
@@ -2667,10 +3202,6 @@ pub fn arm_screen_recording_relaunch_watchdog() {
         .spawn();
 }
 
-fn unimplemented_os(what: &str) -> PlatformError {
-    PlatformError::Unsupported(format!("macos {what} arrives in phase 4"))
-}
-
 /// Shows a macOS notification. Runs on the timer thread, where waiting
 /// the ~100ms for osascript is acceptable.
 pub fn notify(title: &str, body: &str) -> PlatformResult<()> {
@@ -2984,5 +3515,70 @@ mod tests {
         if original {
             let _ = super::set_launch_at_login(true);
         }
+    }
+
+    /// Runs on a logged in desktop. A runner without a window server lists
+    /// no windows, and the assertions hold for an empty list.
+    #[test]
+    fn switchable_windows_belong_to_other_apps_and_are_listed_once() {
+        let windows = super::switchable_windows();
+        let mut ids: Vec<u64> = windows.iter().map(|window| window.id).collect();
+        let listed = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), listed, "a window is listed twice: {windows:?}");
+        for window in &windows {
+            assert_ne!(
+                window.pid,
+                Some(std::process::id()),
+                "Corvo lists its own window"
+            );
+            assert!(window.app_name.is_some(), "a window has no app: {window:?}");
+            // An app can put a window on screen that exposes no AX
+            // title, such as a floating panel, so a missing title is
+            // expected. The command groups those under their app.
+            assert!(
+                window.title.as_deref().is_none_or(|title| !title.trim().is_empty()),
+                "a window has a blank title: {window:?}"
+            );
+        }
+    }
+
+    /// The list is awaited by the first `switch` search, so a hung app
+    /// must not hold it. The budget bounds the Accessibility reads; this
+    /// assertion keeps a regression from making the list slow.
+    /// The first listing in a process connects to the window server and
+    /// costs seconds, which is why the app warms the list at startup.
+    /// Every later listing must stay inside the Accessibility budget, so
+    /// a hung app cannot hold the next one.
+    #[test]
+    fn a_later_window_list_answers_within_the_budget() {
+        let _ = super::switchable_windows();
+        let started = std::time::Instant::now();
+        let _ = super::switchable_windows();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the window list took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Brings a window of another app to the front, so it runs only on
+    /// request: `cargo test -p corvo-platform brings_ -- --ignored`.
+    #[test]
+    #[ignore = "brings a window of another app to the front"]
+    fn brings_the_back_window_to_the_front() {
+        let windows = super::switchable_windows();
+        let Some(target) = windows.get(1) else {
+            eprintln!("only one window is open, so there is nothing to switch to");
+            return;
+        };
+        super::bring_window_forward(target).expect("brings the window to the front");
+        let after = super::switchable_windows();
+        assert_eq!(
+            after.first().map(|window| window.id),
+            Some(target.id),
+            "the target did not become the front window"
+        );
     }
 }

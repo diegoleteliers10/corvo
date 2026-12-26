@@ -1,5 +1,6 @@
 //! Windows implementation of the shared desktop operations.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -689,38 +690,13 @@ impl PlatformOps for WindowsPlatform {
     }
 
     fn list_windows(&self) -> PlatformResult<Vec<WindowHandle>> {
-        let script = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$items = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | ForEach-Object {
-    [pscustomobject]@{ id = [uint64]$_.MainWindowHandle; title = [string]$_.MainWindowTitle; app_name = [string]$_.ProcessName }
-})
-ConvertTo-Json -InputObject $items -Compress -Depth 3
-"#;
-        let output = powershell_output(script)?;
-        Ok(parse_json_array(&output, "window list")?
-            .into_iter()
-            .filter_map(|item| {
-                let id = item.get("id")?.as_u64()?;
-                let title = item.get("title")?.as_str()?.to_owned();
-                let app_name = item
-                    .get("app_name")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                Some(WindowHandle {
-                    id,
-                    title,
-                    app_name,
-                })
-            })
-            .collect())
+        switchable_windows()
     }
 
     fn focus_window(&self, handle: &WindowHandle) -> PlatformResult<()> {
-        let script = format!(
-            "$signature = '[DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);'; Add-Type -MemberDefinition $signature -Name Window -Namespace Corvo; $hwnd = [IntPtr]::new({}); [void][Corvo.Window]::ShowWindowAsync($hwnd, 9); if (-not [Corvo.Window]::SetForegroundWindow($hwnd)) {{ exit 1 }}",
-            handle.id
-        );
-        run_powershell(&script)
+        let window = isize::try_from(handle.id)
+            .map_err(|_| PlatformError::Os("the window id is not a window handle".into()))?;
+        bring_window_forward(window)
     }
 
     fn list_apps(&self) -> PlatformResult<Vec<AppEntry>> {
@@ -1405,6 +1381,203 @@ fn process_id_for_window_title(name: &str) -> Option<u32> {
     };
     unsafe { EnumWindows(visit, &mut search as *mut Search as isize) };
     search.found
+}
+
+/// The top-level windows a user can switch to, front window first.
+///
+/// `EnumWindows` walks the desktop from the front. A window counts when
+/// it is visible, has a title, is not a tool window, is not owned by
+/// another window, and is not cloaked. Windows keeps the windows of a
+/// suspended Store app on the desktop and cloaks them.
+fn switchable_windows() -> PlatformResult<Vec<WindowHandle>> {
+    #[allow(non_snake_case)]
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(isize, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn IsWindowVisible(window: isize) -> i32;
+        fn IsIconic(window: isize) -> i32;
+        fn GetWindowTextLengthW(window: isize) -> i32;
+        fn GetWindowTextW(window: isize, buffer: *mut u16, maximum: i32) -> i32;
+        fn GetWindowThreadProcessId(window: isize, process_id: *mut u32) -> u32;
+        fn GetWindowLongW(window: isize, index: i32) -> i32;
+        fn GetWindow(window: isize, command: u32) -> isize;
+        fn GetClassNameW(window: isize, class: *mut u16, maximum: i32) -> i32;
+    }
+    #[allow(non_snake_case)]
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            window: isize,
+            attribute: u32,
+            value: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x80;
+    const GW_OWNER: u32 = 4;
+    const DWMWA_CLOAKED: u32 = 14;
+
+    struct Collector {
+        own_pid: u32,
+        names: HashMap<u32, Option<String>>,
+        windows: Vec<WindowHandle>,
+    }
+
+    unsafe extern "system" fn collect(window: isize, data: isize) -> i32 {
+        // SAFETY: `data` is the live `Collector` that `switchable_windows`
+        // passes in. The calls only query window state. For a window of
+        // another process, `GetWindowTextW` reads the title cache and sends
+        // no message, so a hung app cannot block the walk.
+        unsafe {
+            let collector = &mut *(data as *mut Collector);
+            if IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == 0 || pid == collector.own_pid {
+                return 1;
+            }
+            // The desktop and the windows behind it have a title and no
+            // tool style, so only the class name tells them apart.
+            let mut class = [0u16; 64];
+            let length = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+            if matches!(
+                String::from_utf16_lossy(&class[..length]).as_str(),
+                "Progman" | "WorkerW"
+            ) {
+                return 1;
+            }
+            let tool = GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW != 0;
+            let owned = GetWindow(window, GW_OWNER) != 0;
+            if tool || owned {
+                return 1;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return 1;
+            }
+            let length = GetWindowTextLengthW(window);
+            if length == 0 {
+                return 1;
+            }
+            let mut buffer = vec![0u16; length as usize + 1];
+            let copied = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32).max(0)
+                as usize;
+            let title = String::from_utf16_lossy(&buffer[..copied])
+                .trim()
+                .to_owned();
+            if title.is_empty() {
+                return 1;
+            }
+            let app_name = collector
+                .names
+                .entry(pid)
+                .or_insert_with(|| window_process_name(pid))
+                .clone();
+            collector.windows.push(WindowHandle {
+                id: window as usize as u64,
+                pid: Some(pid),
+                app_name,
+                title: Some(title),
+                minimized: IsIconic(window) != 0,
+            });
+        }
+        1
+    }
+
+    let mut collector = Collector {
+        own_pid: std::process::id(),
+        names: HashMap::new(),
+        windows: Vec::new(),
+    };
+    // SAFETY: `collect` has the signature `EnumWindows` requires, and it
+    // only touches the collector.
+    let enumerated = unsafe {
+        EnumWindows(
+            collect,
+            (&mut collector as *mut Collector) as isize,
+        )
+    };
+    if enumerated == 0 {
+        return Err(PlatformError::Os(
+            "Windows could not list the desktop windows".into(),
+        ));
+    }
+    Ok(collector.windows)
+}
+
+/// Brings one window to the front and gives it the focus. A minimized
+/// window is restored first. Windows lets only the foreground process
+/// set the foreground window. Corvo holds the last input when the user
+/// picks a row, so the first attempt usually succeeds. A refusal is
+/// retried with Alt held, which releases that rule.
+fn bring_window_forward(window: isize) -> PlatformResult<()> {
+    #[allow(non_snake_case)]
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindow(window: isize) -> i32;
+        fn IsIconic(window: isize) -> i32;
+        fn ShowWindowAsync(window: isize, command: i32) -> i32;
+        fn SetForegroundWindow(window: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn keybd_event(virtual_key: u8, scan_code: u8, flags: u32, extra_info: usize);
+    }
+    const SW_RESTORE: i32 = 9;
+    const VK_MENU: u8 = 0x12;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    /// The switch lands some time after the call returns.
+    const FOREGROUND_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+    const POLL_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// Waits until `window` is the foreground window.
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a live window handle.
+    unsafe fn is_foreground_within(window: isize) -> bool {
+        let deadline = std::time::Instant::now() + FOREGROUND_BUDGET;
+        // SAFETY: `GetForegroundWindow` only reads a global value.
+        while unsafe { GetForegroundWindow() } != window {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(POLL_STEP);
+        }
+        true
+    }
+
+    // SAFETY: every call gets a handle that `IsWindow` checked first.
+    unsafe {
+        if window == 0 || IsWindow(window) == 0 {
+            return Err(PlatformError::Os("the window is closed".into()));
+        }
+        if IsIconic(window) != 0 {
+            ShowWindowAsync(window, SW_RESTORE);
+        }
+        if SetForegroundWindow(window) != 0 && is_foreground_within(window) {
+            return Ok(());
+        }
+        keybd_event(VK_MENU, 0, 0, 0);
+        let switched = SetForegroundWindow(window);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+        if switched != 0 && is_foreground_within(window) {
+            return Ok(());
+        }
+    }
+    Err(PlatformError::Os(format!(
+        "Windows did not bring window {window} to the front"
+    )))
 }
 
 /// The executable name of a process, without its extension.

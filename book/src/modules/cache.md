@@ -40,9 +40,29 @@ scans — uses the same three pieces:
 | Method | Behavior |
 |---|---|
 | `get(ttl)` | the cached value when younger than `ttl`, else `None` |
+| `peek()` | the stored value at any age, for a list that must not blank while it refreshes |
 | `get_or_fetch(ttl, f)` | `get`, else `f()` stored under the same lock; blocking, off-path only |
 | `store(value)` | write and restart the clock |
 | `invalidate()` | drop the value so the next read refetches |
+
+## Stale while refreshing
+
+A list that the user types into must not blank between refreshes.
+`switch-windows` awaits the first listing, then answers from
+`peek()` and starts one background refresh behind a guard flag:
+
+```rust
+match cache().get(TTL) {
+    Some(fresh) => fresh,
+    None => match cache().peek() {
+        Some(stale) => {
+            refresh_in_background();
+            stale
+        }
+        None => fetch_and_store().await,
+    },
+}
+```
 
 ## House TTLs
 

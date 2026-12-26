@@ -29,6 +29,36 @@ when one is missing.
 | Permissions | `permissions::is_granted`, `permissions::request` (macOS TCC) |
 | Updates | the `updates` module (used by the app, not extensions) |
 
+## Switchable windows
+
+`list_windows` returns `WindowHandle` values, front window first:
+
+```rust
+pub struct WindowHandle {
+    pub id: u64,
+    pub pid: Option<u32>,
+    pub app_name: Option<String>,
+    pub title: Option<String>,
+    pub minimized: bool,
+}
+```
+
+`focus_window` restores a minimized window and gives it the focus.
+`WindowHandle::from_ref` builds a handle from a `WindowRef`, the value
+`Action::FocusWindow` carries.
+
+- macOS: Core Graphics lists the on-screen windows in stacking order
+  and Accessibility adds titles and minimized windows. Without the
+  Accessibility permission, titles stay unknown and the list holds
+  on-screen windows only. The first listing in a fresh process connects
+  to the window server and costs seconds, so `corvo-switch-windows`
+  warms the list at startup.
+- Windows: `EnumWindows` walks the desktop front first. Tool windows,
+  owned windows, cloaked windows, and the desktop shells are left out.
+- Linux: `wmctrl -lpx` lists the windows and `xprop` reports the
+  stacking order and the minimized state. Wayland hides windows from
+  other apps, so the call reports `PlatformError::Unsupported`.
+
 ## Calling convention
 
 Slow platform calls run through `smol::unblock` in `execute`, or in

@@ -3972,6 +3972,21 @@ impl Launcher {
         self.results.get(self.selected)
     }
 
+    /// Whether a result earns a frecency visit. A command whose ids name
+    /// short lived things, such as open windows, turns it off so the
+    /// store stays bounded. Unknown ids keep the visit.
+    fn records_frecency(&self, result_id: &str) -> bool {
+        self.registry
+            .commands()
+            .iter()
+            .find(|command| {
+                result_id
+                    .strip_prefix(command.id())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .is_none_or(|command| command.records_frecency())
+    }
+
     /// Runs one declared quick command's execute id without opening
     /// the launcher; the command's toast is the visible confirmation.
     fn execute_declared_quick(&mut self, result_id: &str, cx: &mut Context<Self>) {
@@ -4416,7 +4431,10 @@ impl Launcher {
                 .filter(|command| {
                     command.id() != "web-search-fallback"
                         && scoped_command_id.map_or_else(
-                            || command.prefix().is_none() || !query.trim().is_empty(),
+                            || {
+                                command.prefix().is_none()
+                                    || (command.offers_root_rows() && !query.trim().is_empty())
+                            },
                             |id| command.id() == id,
                         )
                         && ctx
@@ -6722,7 +6740,9 @@ impl Launcher {
                 Some(self.query.as_str())
             };
             if let Ok(mut store) = corvo_config::ranking::FrecencyStore::global().lock() {
-                store.record_visit(&result.id, query_str);
+                if self.records_frecency(&result.id) {
+                    store.record_visit(&result.id, query_str);
+                }
             }
         }
         self.perform(action, window, cx);
@@ -6779,7 +6799,9 @@ impl Launcher {
             Some(self.query.as_str())
         };
         if let Ok(mut store) = corvo_config::ranking::FrecencyStore::global().lock() {
-            store.record_visit(&result.id, query_str);
+            if self.records_frecency(&result.id) {
+                store.record_visit(&result.id, query_str);
+            }
         }
         if result.id == "emoji-picker:open" {
             self.open_emoji_page(window, cx);
@@ -7079,6 +7101,32 @@ impl Launcher {
             }
             Ok(Action::OpenAppUninstaller { name, path }) => {
                 self.open_uninstaller_page(name, path, window, cx);
+            }
+            Ok(Action::FocusWindow(target)) => {
+                let handle = corvo_platform::WindowHandle::from_ref(target);
+                // The chosen window takes the focus. dismiss() would hand
+                // it back to the app that was frontmost before.
+                self.previous_app = None;
+                self.dismiss(window);
+                cx.spawn(async move |_this, cx| {
+                    // The panel leaves the screen before the chosen window
+                    // takes the focus, so the two do not fight for it.
+                    smol::Timer::after(std::time::Duration::from_millis(50)).await;
+                    let result = smol::unblock(move || ops.focus_window(&handle)).await;
+                    cx.update(|cx| {
+                        if let Err(error) = result {
+                            show_action_toast(
+                                ToastNotice::failure(
+                                    ToastCategory::Window,
+                                    "Could not switch window",
+                                    error.to_string(),
+                                ),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
             }
             Ok(Action::OpenFileSearch) => self.open_files_page(window, cx),
             Ok(Action::OpenCalculatorHistory) => {

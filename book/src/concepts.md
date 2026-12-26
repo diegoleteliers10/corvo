@@ -15,6 +15,8 @@ pub trait Command: Send + Sync {
 
     fn actions(&self, result_id: &str) -> Vec<CommandAction> { Vec::new() }
     fn priority(&self) -> u8 { 50 }
+    fn offers_root_rows(&self) -> bool { true }
+    fn records_frecency(&self) -> bool { true }
 }
 ```
 
@@ -27,6 +29,15 @@ pub trait Command: Send + Sync {
   first word of the query, lowercased, is matched against them.
 - **`priority`** — wins ties when two commands answer the same
   query. Default 50; raise only with a reason.
+- **`offers_root_rows`** — `true` by default. A prefix command whose
+  entry row is emitted elsewhere in the launcher returns `false`, so
+  root search does not probe it and its rows stay out of unrelated
+  searches. `switch-windows` is the current example: its entry row
+  comes from `builtin-commands`.
+- **`records_frecency`** — `true` by default. A command whose result
+  ids name short lived things returns `false`, so the launcher does not
+  store a visit per id. `switch-windows` keys its rows by window id,
+  which lives only as long as the window.
 
 ## Result ids
 

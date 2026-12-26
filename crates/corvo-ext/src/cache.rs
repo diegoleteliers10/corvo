@@ -50,6 +50,21 @@ impl<T: Clone> TtlCache<T> {
         (fetched_at.elapsed() < ttl).then(|| value.clone())
     }
 
+    /// The stored value, whatever its age. Call it with
+    /// [`age`](Self::age) when a command must answer a keystroke from a
+    /// snapshot it would not show to a fresh invocation.
+    pub fn peek(&self) -> Option<T> {
+        let guard = self.entry.lock().ok()?;
+        guard.as_ref().map(|(_, value)| value.clone())
+    }
+
+    /// How long ago the value was stored, or `None` when the cache is
+    /// empty.
+    pub fn age(&self) -> Option<Duration> {
+        let guard = self.entry.lock().ok()?;
+        guard.as_ref().map(|(stored_at, _)| stored_at.elapsed())
+    }
+
     /// The cached value when fresh, else `fetch()`, stored under the
     /// same lock after the fetch completes. Blocking; call it from an
     /// unblock executor, never from `search`.
@@ -111,5 +126,19 @@ mod tests {
         let cache = TtlCache::new();
         cache.store("value");
         assert_eq!(cache.get(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn peek_returns_the_stored_value_at_any_age() {
+        let cache: TtlCache<&str> = TtlCache::new();
+        assert_eq!(cache.peek(), None);
+        assert_eq!(cache.age(), None);
+        cache.store("stale");
+        assert_eq!(cache.get(Duration::ZERO), None);
+        assert_eq!(cache.peek(), Some("stale"));
+        assert!(cache.age().is_some_and(|age| age < Duration::from_secs(1)));
+        cache.invalidate();
+        assert_eq!(cache.peek(), None);
+        assert_eq!(cache.age(), None);
     }
 }

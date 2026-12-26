@@ -34,6 +34,7 @@ fn main() {
     corvo_app_launcher::warmup();
     corvo_emoji_picker::warmup();
     corvo_calculator::warmup();
+    corvo_switch_windows::warmup();
     let config = corvo_config::ConfigService::load();
     let launch_at_login = config.settings().launch_at_login;
     std::thread::spawn(move || {

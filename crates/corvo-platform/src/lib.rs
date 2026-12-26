@@ -39,12 +39,34 @@ mod macos;
 // #[cfg(target_os = "windows")]
 // mod windows;
 
-/// A window on the desktop, as `window-management` sees it.
+/// One window the user can switch to. `PlatformOps::list_windows`
+/// returns them front window first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowHandle {
+    /// The OS window id: a CGWindowID, an HWND, or an X11 window id.
     pub id: u64,
-    pub title: String,
+    /// The process that owns the window, when the OS reports it.
+    pub pid: Option<u32>,
+    /// The display name of the owning application.
     pub app_name: Option<String>,
+    /// The window title. `None` when the OS withholds it: macOS gives
+    /// window titles only to a process trusted for Accessibility.
+    pub title: Option<String>,
+    /// Whether the window is minimized.
+    pub minimized: bool,
+}
+
+impl WindowHandle {
+    /// The identity half of a handle, which is all `focus_window` reads.
+    pub fn from_ref(window: corvo_core::WindowRef) -> Self {
+        Self {
+            id: window.id,
+            pid: window.pid,
+            app_name: None,
+            title: None,
+            minimized: false,
+        }
+    }
 }
 
 /// One installed application, as `app-launcher` sees it.
@@ -98,7 +120,11 @@ pub trait PlatformOps: Send + Sync {
     fn lock(&self) -> PlatformResult<()>;
     fn sleep(&self) -> PlatformResult<()>;
     fn shutdown(&self) -> PlatformResult<()>;
+    /// The windows the user can switch to, front window first.
+    /// Corvo's own windows are left out.
     fn list_windows(&self) -> PlatformResult<Vec<WindowHandle>>;
+    /// Brings one window to the front and gives it the focus. A window
+    /// that vanished since `list_windows` reports an error.
     fn focus_window(&self, handle: &WindowHandle) -> PlatformResult<()>;
     /// Installed applications for the launcher corpus.
     fn list_apps(&self) -> PlatformResult<Vec<AppEntry>>;

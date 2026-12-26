@@ -1152,6 +1152,7 @@ dependencies = [
  "corvo-pomodoro",
  "corvo-quicklinks",
  "corvo-snippets",
+ "corvo-switch-windows",
  "corvo-system-actions",
  "corvo-text-utilities",
  "corvo-ui",
@@ -1395,6 +1396,18 @@ dependencies = [
  "corvo-core",
  "corvo-ext",
  "corvo-platform",
+]
+
+[[package]]
+name = "corvo-switch-windows"
+version = "0.7.2"
+dependencies = [
+ "async-trait",
+ "corvo-config",
+ "corvo-core",
+ "corvo-ext",
+ "corvo-platform",
+ "smol",
 ]
 
 [[package]]

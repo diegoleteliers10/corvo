@@ -18,7 +18,7 @@ corvo/
 │   ├── corvo-platform/       # PlatformOps trait + linux/windows/macos implementations
 │   ├── corvo-ui/             # GPUI window, layer_shell/popup, rendering
 │   └── corvo-config/         # settings, hotkeys, persistence
-├── commands/                  # one crate per extension (20 today)
+├── commands/                  # one crate per extension (22 today)
 │   ├── app-launcher/          # ... browser-tabs/ and the rest
 ├── templates/extension/       # the copy-me starting point for a new command
 ├── book/                      # the extension docs, published on GitHub Pages
@@ -82,8 +82,18 @@ pub trait Command: Send + Sync {
   pattern is: a static cache, a `fetch_*` warm-up the UI runs through
   `smol::unblock`, and `cache().get(ttl)` in `search`.
 - `execute` returns an `Action` (`Open`, `Copy`, `RunShell`, `ShowToast`,
-  `CloseWindow`). It does not directly manipulate the window — the UI
-  layer interprets the `Action`.
+  `CloseWindow`, `FocusWindow`). It does not directly manipulate the window —
+  the UI layer interprets the `Action`. `FocusWindow` takes a
+  `corvo_core::WindowRef` and brings that window forward without the
+  previous app taking the focus back.
+- A prefix command that has its entry row elsewhere in the launcher
+  overrides `offers_root_rows` to `false`. Root search still probes
+  every command with a prefix, and a command that answers there with
+  its own rows would put them into unrelated searches.
+- A command whose result ids name short lived things overrides
+  `records_frecency` to `false`. Frecency keys on the result id, so a
+  visit per id would grow the store without helping a later search.
+  `switch-windows` keys its rows by window id and turns it off.
 - Build rows and menus with the kit, not by hand:
   `corvo_ext::list` (rows, sections, open entries, empty states,
   the fuzzy tail), `corvo_ext::actions` (menu builders),

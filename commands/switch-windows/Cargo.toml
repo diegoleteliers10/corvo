@@ -1,0 +1,13 @@
+[package]
+name = "corvo-switch-windows"
+version = "0.7.2"
+edition = "2021"
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+corvo-config = { workspace = true }
+corvo-core = { workspace = true }
+corvo-ext = { workspace = true }
+corvo-platform = { workspace = true }
+smol = { workspace = true }
