@@ -1327,6 +1327,8 @@ pub struct Launcher {
     /// Focused field and per-field state on a Form page.
     extension_form: ExtensionFormState,
     cursor_visible: bool,
+    /// Selected character range in `query` for Primary+A select all.
+    query_selection: Option<std::ops::Range<usize>>,
     results: Vec<SearchResult>,
     selected: usize,
     search_seq: u64,
@@ -1875,6 +1877,7 @@ impl Launcher {
             extension_button_focus: 0,
             extension_form: ExtensionFormState::default(),
             cursor_visible: true,
+            query_selection: None,
             results: cached_initial_results().as_ref().clone(),
             selected: 0,
             search_seq: 0,
@@ -2035,7 +2038,23 @@ impl Launcher {
         .detach();
     }
 
+    /// Byte range in `query` for a selected range of characters.
+    fn query_byte_range(&self, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let mut starts: Vec<usize> = self.query.char_indices().map(|(i, _)| i).collect();
+        starts.push(self.query.len());
+        let start = *starts.get(range.start).unwrap_or(&self.query.len());
+        let end = *starts.get(range.end).unwrap_or(&self.query.len());
+        start..end
+    }
+
+    /// Replaces the selected range, if any, before inserting `text`.
     fn insert_str(&mut self, text: &str) {
+        if let Some(range) = self.query_selection.take() {
+            let bytes = self.query_byte_range(&range);
+            self.query.replace_range(bytes, text);
+            self.cursor_idx = range.start + text.chars().count();
+            return;
+        }
         let byte_idx = self
             .query
             .char_indices()
@@ -2047,6 +2066,12 @@ impl Launcher {
     }
 
     fn backspace_char(&mut self) -> bool {
+        if let Some(range) = self.query_selection.take() {
+            let bytes = self.query_byte_range(&range);
+            self.query.drain(bytes);
+            self.cursor_idx = range.start;
+            return true;
+        }
         if self.cursor_idx > 0 {
             let prev_idx = self.cursor_idx - 1;
             if let Some((byte_start, ch)) = self.query.char_indices().nth(prev_idx) {
@@ -2060,6 +2085,12 @@ impl Launcher {
     }
 
     fn delete_char(&mut self) -> bool {
+        if let Some(range) = self.query_selection.take() {
+            let bytes = self.query_byte_range(&range);
+            self.query.drain(bytes);
+            self.cursor_idx = range.start;
+            return true;
+        }
         if self.cursor_idx < self.query.chars().count() {
             if let Some((byte_start, ch)) = self.query.char_indices().nth(self.cursor_idx) {
                 let byte_end = byte_start + ch.len_utf8();
@@ -2071,6 +2102,7 @@ impl Launcher {
     }
 
     fn cursor_word_left(&mut self) {
+        self.query_selection = None;
         if self.cursor_idx == 0 {
             return;
         }
@@ -2093,6 +2125,7 @@ impl Launcher {
     }
 
     fn cursor_word_right(&mut self) {
+        self.query_selection = None;
         let chars: Vec<char> = self.query.chars().collect();
         let len = chars.len();
         if self.cursor_idx >= len {
@@ -3064,8 +3097,19 @@ impl Launcher {
             return;
         }
 
+        // Primary+A: Select all query text.
+        if mods.is_command_alone() && key == "a" {
+            self.query_selection = (!self.query.is_empty()).then(|| 0..self.query.chars().count());
+            self.cursor_idx = self.query.chars().count();
+            self.cursor_visible = true;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         // Primary+Left / Ctrl+A: Line start
         if (mods.is_command_alone() && key == "left") || (mods.is_ctrl_alone() && key == "a") {
+            self.query_selection = None;
             self.cursor_idx = 0;
             cx.notify();
             cx.stop_propagation();
@@ -3082,12 +3126,14 @@ impl Launcher {
 
         // Left / Right: Single character movement
         if mods.is_unmodified() && key == "left" && self.page != LauncherPage::Emoji {
+            self.query_selection = None;
             self.cursor_idx = self.cursor_idx.saturating_sub(1);
             cx.notify();
             cx.stop_propagation();
             return;
         }
         if mods.is_unmodified() && key == "right" && self.page != LauncherPage::Emoji {
+            self.query_selection = None;
             self.cursor_idx = (self.cursor_idx + 1).min(self.query.chars().count());
             cx.notify();
             cx.stop_propagation();
@@ -3096,6 +3142,7 @@ impl Launcher {
 
         // Home / End
         if mods.is_unmodified() && key == "home" {
+            self.query_selection = None;
             if self.query.is_empty() {
                 self.select(0, cx);
             } else {
@@ -3106,6 +3153,7 @@ impl Launcher {
             return;
         }
         if mods.is_unmodified() && key == "end" {
+            self.query_selection = None;
             if self.query.is_empty() {
                 let last = self.selectable_count().saturating_sub(1);
                 self.select(last, cx);
@@ -7895,6 +7943,28 @@ impl Launcher {
             "Search for apps and commands...".into()
         };
 
+        let query_content = match &self.query_selection {
+            Some(range) => {
+                let chars: Vec<char> = self.query.chars().collect();
+                let before: String = chars[..range.start].iter().collect();
+                let selected: String = chars[range.start..range.end].iter().collect();
+                let after: String = chars[range.end..].iter().collect();
+                div()
+                    .flex()
+                    .items_center()
+                    .child(before)
+                    .child(
+                        div()
+                            .bg(rgb(COLOR_ROW_SELECTED))
+                            .px_0p5()
+                            .rounded_sm()
+                            .child(selected),
+                    )
+                    .child(after)
+                    .into_any_element()
+            }
+            None => div().child(self.query.clone()).into_any_element(),
+        };
         let input_view = if self.query.is_empty() {
             div()
                 .id("search-input-content")
@@ -7928,7 +7998,7 @@ impl Launcher {
                         .relative()
                         .top(px(2.0))
                         .text_color(rgb(COLOR_TEXT))
-                        .child(self.query.clone()),
+                        .child(query_content),
                 )
                 .child(render_cursor(
                     cursor_x,
@@ -10003,7 +10073,7 @@ impl Launcher {
             .occlude()
             .absolute()
             .right(px(12.0))
-            .bottom(px(10.0))
+            .bottom(px(62.0))
             .w(px(280.0))
             .flex()
             .flex_col()
