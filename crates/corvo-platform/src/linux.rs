@@ -1822,13 +1822,14 @@ fn process_name(pid: u32) -> Option<String> {
 /// decides. A window the root window does not list keeps its place
 /// behind the listed ones.
 fn order_by_stacking(windows: &mut [WindowHandle], stacking: &[u64]) {
-    let position = |id: u64| {
-        stacking
-            .iter()
-            .position(|stacked| *stacked == id)
-            .unwrap_or(stacking.len())
+    let rank = |id: u64| match stacking.iter().position(|stacked| *stacked == id) {
+        // `_NET_CLIENT_LIST_STACKING` runs bottom to top, so a larger
+        // index is closer to the front.
+        Some(index) => (false, std::cmp::Reverse(index)),
+        // Unlisted windows stay behind the listed ones.
+        None => (true, std::cmp::Reverse(0)),
     };
-    windows.sort_by_key(|window| std::cmp::Reverse(position(window.id)));
+    windows.sort_by_key(|window| rank(window.id));
 }
 
 /// Parses the ids in the output of `xprop -root
