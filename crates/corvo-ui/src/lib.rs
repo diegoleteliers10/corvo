@@ -31,6 +31,8 @@ const WINDOW_WIDTH: f32 = 750.0;
 const WINDOW_HEIGHT: f32 = 475.0;
 const COMPACT_WINDOW_HEIGHT: f32 = 58.0;
 const ROW_HEIGHT: f32 = 38.0;
+/// Vertical gap below a row in the virtualized results list (`mb_0p5`).
+const RESULTS_ROW_GAP: f32 = 2.0;
 const ICON_SIZE: f32 = 26.0;
 /// Corner radius of the launcher panel, in logical pixels. `rounded_xl` in
 /// the element tree and the HWND region on Windows both read this value, so
@@ -285,6 +287,14 @@ async fn search_off_thread(
 ) -> Vec<SearchResult> {
     cx.background_spawn(async move { command.search(&query, &ctx).await })
         .await
+}
+
+/// Calculator cards are taller than ordinary rows and section headers.
+/// Mixed-height lists use the plain scroller instead of `uniform_list`.
+fn results_have_uniform_height(results: &[SearchResult]) -> bool {
+    !results
+        .iter()
+        .any(|result| result.id.starts_with("calculator:"))
 }
 
 fn cached_query_results(
@@ -1323,6 +1333,7 @@ pub struct Launcher {
     /// The active page search. Replacing it cancels the stale refresh.
     search_task: Option<Task<()>>,
     results_scroll_handle: ScrollHandle,
+    results_uniform_scroll_handle: UniformListScrollHandle,
     emoji_scroll_handle: ScrollHandle,
     clipboard_scroll_handle: UniformListScrollHandle,
     file_scroll_handle: ScrollHandle,
@@ -1859,6 +1870,7 @@ impl Launcher {
             search_seq: 0,
             search_task: None,
             results_scroll_handle: ScrollHandle::new(),
+            results_uniform_scroll_handle: UniformListScrollHandle::new(),
             emoji_scroll_handle: ScrollHandle::new(),
             clipboard_scroll_handle: UniformListScrollHandle::new(),
             file_scroll_handle: ScrollHandle::new(),
@@ -2170,7 +2182,7 @@ impl Launcher {
 
     fn refresh_current_page(&mut self, cx: &mut Context<Self>) {
         self.selected = 0;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         match self.page {
             LauncherPage::Root => self.refresh(cx),
             LauncherPage::Emoji => self.refresh_emoji(cx),
@@ -2914,7 +2926,7 @@ impl Launcher {
                 self.force_expanded = true;
                 self.sync_palette_size(window, cx);
                 self.selected = 0;
-                self.results_scroll_handle.scroll_to_item(0);
+                self.scroll_results_to(0);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -3251,7 +3263,7 @@ impl Launcher {
         self.actions_open = false;
         self.burger_menu_open = false;
         self.filter_dropdown_open = false;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         self.refresh(cx);
         self.sync_palette_size(window, cx);
         cx.notify();
@@ -3285,7 +3297,7 @@ impl Launcher {
         self.actions_open = false;
         self.burger_menu_open = false;
         self.filter_dropdown_open = false;
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         self.refresh_calculator_history(cx);
         self.sync_palette_size(window, cx);
         cx.notify();
@@ -3332,7 +3344,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -3735,7 +3747,7 @@ impl Launcher {
             self.port_input_active = false;
         }
         let flat_idx = self.root_to_flat.get(self.selected).copied().unwrap_or(0);
-        self.results_scroll_handle.scroll_to_item(flat_idx);
+        self.scroll_results_to(flat_idx);
         cx.notify();
     }
 
@@ -4375,7 +4387,7 @@ impl Launcher {
             apply_result_preferences(&mut self.results, &settings, "");
             self.rebuild_root_flat_items();
             self.selected = 0;
-            self.results_scroll_handle.scroll_to_item(0);
+            self.scroll_results_to(0);
             cx.notify();
         } else {
             self.results = if scoped_command_id.is_some() {
@@ -4386,7 +4398,7 @@ impl Launcher {
             apply_result_preferences(&mut self.results, &settings, &query);
             self.rebuild_root_flat_items();
             self.selected = 0;
-            self.results_scroll_handle.scroll_to_item(0);
+            self.scroll_results_to(0);
             cx.notify();
         }
         // Only the latest refresh may write results; a stale task from
@@ -4557,7 +4569,7 @@ impl Launcher {
                             .unwrap_or(0);
                     } else {
                         launcher.selected = 0;
-                        launcher.results_scroll_handle.scroll_to_item(0);
+                        launcher.scroll_results_to(0);
                     }
                     launcher.actions_open = false;
                     launcher.actions = Vec::new();
@@ -4966,7 +4978,7 @@ impl Launcher {
                     } else {
                         0
                     };
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -5008,7 +5020,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -5047,7 +5059,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -5112,7 +5124,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -6242,7 +6254,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -6284,7 +6296,7 @@ impl Launcher {
                     launcher.selected = launcher
                         .selected
                         .min(launcher.results.len().saturating_sub(1));
-                    launcher.results_scroll_handle.scroll_to_item(0);
+                    launcher.scroll_results_to(0);
                     cx.notify();
                 }
             });
@@ -7423,7 +7435,7 @@ impl Launcher {
                     markdown,
                     metadata,
                 });
-                self.results_scroll_handle.scroll_to_item(0);
+                self.scroll_results_to(0);
                 cx.notify();
             }
             Ok(Action::ShowToast(msg)) => {
@@ -7721,7 +7733,7 @@ impl Launcher {
         self.selected = 0;
         self.results = cached_initial_results();
         self.rebuild_root_flat_items();
-        self.results_scroll_handle.scroll_to_item(0);
+        self.scroll_results_to(0);
         window.focus(&self.focus_handle, cx);
         // The resident HWND keeps the height the last session left behind.
         // Collapse to the compact height before showing, so the panel never
@@ -7899,41 +7911,54 @@ impl Launcher {
             })
     }
 
-    fn results_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        if self.results.is_empty() {
-            div().id("no-results").flex_1()
-        } else {
-            let mut row_views: Vec<Stateful<Div>> = Vec::new();
+    /// The root list is either a uniform list or a plain scroller. Address
+    /// both handles so keyboard navigation works in either mode.
+    fn scroll_results_to(&self, flat_idx: usize) {
+        self.results_scroll_handle.scroll_to_item(flat_idx);
+        self.results_uniform_scroll_handle
+            .scroll_to_item(flat_idx, ScrollStrategy::Nearest);
+    }
+
+    /// A section header sized either for the virtualized list (`height`
+    /// includes the row gap) or for the plain scroller.
+    fn section_header(title: &SharedString, height: f32, bottom_padding: f32) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("section-header-{title}")))
+            .w_full()
+            .h(px(height))
+            .px(px(6.0))
+            .flex()
+            .items_end()
+            .pb(px(bottom_padding))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(COLOR_TEXT_DIM))
+                    .child(title.clone()),
+            )
+    }
+
+    fn results_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !results_have_uniform_height(&self.results) {
+            let mut row_views = Vec::new();
             for item in &self.root_flat_items {
                 match item {
                     RootFlatItem::Header(title) => {
                         row_views.push(
-                            div()
-                                .id(SharedString::from(format!("section-header-{title}")))
-                                .w_full()
-                                .h(px(self.row_height))
-                                .px(px(6.0))
-                                .flex()
-                                .items_end()
-                                .pb_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(COLOR_TEXT_DIM))
-                                        .child(title.clone()),
-                                ),
+                            Self::section_header(title, self.row_height, 4.0).into_any_element(),
                         );
                     }
                     RootFlatItem::Row(result_idx) => {
                         if let Some(result) = self.results.get(*result_idx) {
-                            row_views.push(self.result_row(*result_idx, result, cx));
+                            row_views.push(
+                                self.result_row(*result_idx, result, cx).into_any_element(),
+                            );
                         }
                     }
                 }
             }
-
-            div()
+            return div()
                 .id("results")
                 .flex_1()
                 .w_full()
@@ -7944,9 +7969,45 @@ impl Launcher {
                 .overflow_y_scroll()
                 .track_scroll(&self.results_scroll_handle)
                 .children(row_views)
+                .into_any_element();
         }
-    }
 
+        uniform_list(
+            "results",
+            self.root_flat_items.len(),
+            cx.processor(
+                |launcher: &mut Self, range: std::ops::Range<usize>, _window, cx| {
+                    let pitch = launcher.row_height + RESULTS_ROW_GAP;
+                    range
+                        .map(|flat_idx| match &launcher.root_flat_items[flat_idx] {
+                            RootFlatItem::Header(title) => Self::section_header(
+                                title,
+                                pitch,
+                                4.0 + RESULTS_ROW_GAP,
+                            )
+                            .into_any_element(),
+                            RootFlatItem::Row(result_idx) => div()
+                                .w_full()
+                                .h(px(pitch))
+                                .flex_none()
+                                .child(launcher.result_row(
+                                    *result_idx,
+                                    &launcher.results[*result_idx],
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
+        )
+        .flex_1()
+        .w_full()
+        .px(px(6.0))
+        .pb(px(56.0))
+        .track_scroll(&self.results_uniform_scroll_handle)
+        .into_any_element()
+    }
     fn brew_subheader(&self) -> Div {
         div()
             .flex_none()
@@ -7991,7 +8052,7 @@ impl Launcher {
             .child("CALCULATOR HISTORY")
     }
 
-    fn calculator_history_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn calculator_history_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.results.is_empty() {
             let message = if self.query.trim().is_empty() {
                 "No calculations yet. Run a calculation and commit its result to store it."
@@ -8006,7 +8067,8 @@ impl Launcher {
                 .pt(px(24.0))
                 .text_size(px(13.0))
                 .text_color(rgb(COLOR_TEXT_DIM))
-                .child(message);
+                .child(message)
+                .into_any_element();
         }
         self.results_list(cx)
     }
@@ -12320,7 +12382,7 @@ fn open_launcher_for(page: LauncherPage, query: String, cx: &mut App) {    corvo
             launcher.results = cached_initial_results().as_ref().clone();
         }
         launcher.rebuild_root_flat_items();
-        launcher.results_scroll_handle.scroll_to_item(0);
+        launcher.scroll_results_to(0);
         if launcher.page == LauncherPage::Clipboard {
             launcher.rebuild_clipboard_flat_items();
             launcher.refresh_clipboard(cx);
@@ -12455,6 +12517,28 @@ mod tests {
             *lock = std::sync::Arc::new(rows);
         }
         test();
+    }
+
+    #[test]
+    fn mixed_height_lists_fall_back_to_the_scroller() {
+        let row = |id: &str| SearchResult {
+            id: id.into(),
+            title: "Row".into(),
+            subtitle: None,
+            icon: Icon::App,
+            score: 100,
+            accessory: None,
+            accessories: Vec::new(),
+            section: None,
+        };
+        assert!(results_have_uniform_height(&[
+            row("app-launcher:safari"),
+            row("snippets:hello"),
+        ]));
+        assert!(!results_have_uniform_height(&[
+            row("app-launcher:safari"),
+            row("calculator:ok:2+2"),
+        ]));
     }
 
     /// The five feature-pane rows are emitted too, so their aliases work
